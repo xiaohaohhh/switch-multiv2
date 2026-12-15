@@ -1,5 +1,5 @@
 diff --git a/crates/codex-plus-core/src/protocol_proxy.rs b/crates/codex-plus-core/src/protocol_proxy.rs
-index 0da967d..bfcf754 100644
+index 0da967d..3030c85 100644
 --- a/crates/codex-plus-core/src/protocol_proxy.rs
 +++ b/crates/codex-plus-core/src/protocol_proxy.rs
 @@ -17,6 +17,9 @@ use crate::settings::{RelayProtocol, SettingsStore};
@@ -250,7 +250,7 @@ index 0da967d..bfcf754 100644
          let mut response = Box::pin(open_responses_proxy_request_once(
              &body,
              settings.clone(),
-@@ -4506,8 +4729,47 @@ async fn open_responses_proxy_request_with_extensions(
+@@ -4506,8 +4729,44 @@ async fn open_responses_proxy_request_with_extensions(
              session_headers,
              live_request_id,
              forced.clone(),
@@ -282,11 +282,8 @@ index 0da967d..bfcf754 100644
 +                    beta_features, session_headers, None, forced.clone(), OpaqueRecovery::Replay,
 +                )).await {
 +                    if verify_portable_response(&mut replay).await {
-+                        return if portable_mode::mark_portable(&state_dir, thread).is_ok() {
-+                            Ok(replay)
-+                        } else {
-+                            Ok(response)
-+                        };
++                        let _ = portable_mode::mark_portable(&state_dir, thread);
++                        return Ok(replay);
 +                    }
 +                    retry_after = recovery_retry_after(&replay);
 +                }
@@ -298,7 +295,7 @@ index 0da967d..bfcf754 100644
          if response.is_success() || attempt >= EXTENSION_RETRY_LIMIT {
              return Ok(response);
          }
-@@ -4517,7 +4779,13 @@ async fn open_responses_proxy_request_with_extensions(
+@@ -4517,7 +4776,13 @@ async fn open_responses_proxy_request_with_extensions(
                  attempt += 1;
                  if let Some(model) = decision.model {
                      request_json["model"] = json!(model);
@@ -313,7 +310,7 @@ index 0da967d..bfcf754 100644
                  }
                  tokio::time::sleep(decision.delay).await;
              }
-@@ -4558,6 +4826,7 @@ async fn open_responses_proxy_request_once(
+@@ -4558,6 +4823,7 @@ async fn open_responses_proxy_request_once(
      session_headers: ProxySessionHeaders<'_>,
      live_request_id: Option<&str>,
      forced: Option<ForcedRelay>,
@@ -321,7 +318,7 @@ index 0da967d..bfcf754 100644
  ) -> anyhow::Result<UpstreamProxyResponse> {
      // 拓展可以用 gateway.replaces 关掉内置的推理折叠、本地压缩、exec 适配，自己在 upstream 段里做。
      set_message_phase_fill(
-@@ -4711,7 +4980,8 @@ async fn open_responses_proxy_request_once(
+@@ -4711,7 +4977,8 @@ async fn open_responses_proxy_request_once(
          .is_some_and(|scope| scope.has_more_candidates);
      // 「请求避震」默认关闭，开着才有状态。拓展用 gateway.replaces 关掉了它：上游错误原样交回，
      // 要不要重发交给拓展的 gateway.error。
@@ -331,17 +328,21 @@ index 0da967d..bfcf754 100644
          || crate::extension_gateway::builtin_replaced("builtin:auto-retry")
      {
          None
-@@ -4960,7 +5230,8 @@ async fn open_responses_proxy_request_once(
+@@ -4960,16 +5227,21 @@ async fn open_responses_proxy_request_once(
          // 别家签发的加密内容（#2777）：只在发往真实上游时处理（网关那一跳由网关自己处理）；
          // 「严格推理历史」的约定是认证失败不降级，开着时不动。
          // 拓展用 gateway.replaces 关掉 builtin:foreign-reasoning 时同样不动：加密项原样发出，拒收也不重发。
 -        let foreign_reasoning_handled = wire_api == UpstreamWireApi::Responses
-+        let foreign_reasoning_handled = opaque_recovery == OpaqueRecovery::Disabled
-+            && wire_api == UpstreamWireApi::Responses
++        let reasoning_compatibility = wire_api == UpstreamWireApi::Responses
              && !via_gateway
              && !relay.strict_responses_reasoning
              && !crate::extension_gateway::builtin_replaced("builtin:foreign-reasoning");
-@@ -4969,7 +5240,8 @@ async fn open_responses_proxy_request_once(
++        let foreign_reasoning_handled =
++            opaque_recovery == OpaqueRecovery::Disabled && reasoning_compatibility;
++        let reasoning_content_handled =
++            opaque_recovery != OpaqueRecovery::Replay && reasoning_compatibility;
+         // 被拒记忆按「供应商 + 这次实际使用的 Key / 账号」分开记（网关展开的 Key 候选、本地代理选中的 Key 都在
+         // relay.api_key 里；官方登录成员按账号）。
          let foreign_scope = foreign_reasoning_scope(&relay, official_credential.as_ref());
          // #3533：若该上游 scope 曾明确拒收过当前外来压缩检查点，用按 scope 隔离的缓存交接提前替换；
          // 切回原签发上游（未拒收过）时绝不提前替换原生 checkpoint。
@@ -351,7 +352,16 @@ index 0da967d..bfcf754 100644
              && let Some(thread_id) = crate::foreign_compaction_handoff::extract_thread_id(
                  session_headers.thread_id,
                  session_headers.session_id,
-@@ -5335,7 +5607,8 @@ async fn open_responses_proxy_request_once(
+@@ -5036,7 +5308,7 @@ async fn open_responses_proxy_request_once(
+         foreign_compaction_dropped = compaction_dropped_now || native_compaction_degraded > 0;
+         // #2917：这家（供应商 + Key / 账号）的这个模型拒收过推理项的明文 content，提前清空。
+         // 拒收重发时请求从头重建，也是靠这里清空。
+-        if foreign_reasoning_handled {
++        if reasoning_content_handled {
+             let emptied = crate::foreign_reasoning::strip_remembered_reasoning_content(
+                 &foreign_scope,
+                 &mut upstream_body,
+@@ -5335,15 +5607,16 @@ async fn open_responses_proxy_request_once(
          // 各家拒收的状态码不一，4xx 都看，但只认错误体里的措辞。
          // #2917：上游说推理项的 content 必须为空（别家转换回来的明文思考），清空后对同一候选重发一次。
          // #3533：上游明确拒收外来压缩检查点，从本机可见 rollout 生成文字交接并重试一次。
@@ -361,6 +371,25 @@ index 0da967d..bfcf754 100644
              && wire_api == UpstreamWireApi::Responses
              && crate::foreign_compaction_handoff::has_foreign_compaction(&upstream_body);
          let foreign_rejection_possible = foreign_retries < crate::foreign_reasoning::MAX_RETRIES
+             && crate::foreign_reasoning::has_encrypted_items(&upstream_body);
+         let content_rejection_possible = !reasoning_content_retried
+             && crate::foreign_reasoning::has_reasoning_content(&upstream_body);
+-        let inspect_foreign_reasoning =
+-            foreign_reasoning_handled && (foreign_rejection_possible || content_rejection_possible);
++        let inspect_foreign_reasoning = (foreign_reasoning_handled && foreign_rejection_possible)
++            || (reasoning_content_handled && content_rejection_possible);
+         if (400..500).contains(&status_code)
+             && (foreign_compaction_possible || inspect_foreign_reasoning)
+         {
+@@ -5353,7 +5626,7 @@ async fn open_responses_proxy_request_once(
+             let inspected = crate::responses_exec_transport::inspect_error_body(
+                 upstream,
+                 |status, _, body| {
+-                    if foreign_reasoning_handled
++                    if reasoning_content_handled
+                         && content_rejection_possible
+                         && crate::foreign_reasoning::is_reasoning_content_rejection(
+                             status, body, sent_body,
 @@ -5928,17 +6201,20 @@ async fn open_responses_proxy_request_once(
          // （ChatGPT 后端、Grok 等先回 200 和 response.created，再发 response.failed / error）。
          // 只要还没提交给 Codex，同样改写请求后对同一候选重发；没开「请求避震」时也为这两类预读，
@@ -375,7 +404,8 @@ index 0da967d..bfcf754 100644
 +            && foreign_reasoning_handled
              && foreign_retries < crate::foreign_reasoning::MAX_RETRIES
              && crate::foreign_reasoning::has_encrypted_items(&upstream_body);
-         let reasoning_content_watch = foreign_reasoning_handled
+-        let reasoning_content_watch = foreign_reasoning_handled
++        let reasoning_content_watch = reasoning_content_handled
              && !reasoning_content_retried
              && crate::foreign_reasoning::has_reasoning_content(&upstream_body);
          // 只在直连中转时启用：经网关转发的请求由网关那一跳处理，官方账号成员不会这样拒收。
@@ -395,6 +425,15 @@ index 0da967d..bfcf754 100644
          {
              match read_responses_stream_for_buffering(&mut upstream, live_request_id).await {
                  BufferedResponsesStream::Complete {
+@@ -5969,7 +6244,7 @@ async fn open_responses_proxy_request_once(
+                         request_trace.first_output_at_ms = Some(first_output_at_ms);
+                     }
+                     // 整段缓冲：还没向 Codex 写出任何字节，流内拒收推理明文（#2917）可以清空后重发。
+-                    if foreign_reasoning_handled
++                    if reasoning_content_handled
+                         && !reasoning_content_retried
+                         && let Some((code, message)) = terminal_failure.as_ref()
+                         && crate::foreign_reasoning::is_reasoning_content_stream_failure(
 @@ -6114,6 +6389,7 @@ async fn open_responses_proxy_request_once(
              && !experimental_local_compaction
              && !exec_adapted

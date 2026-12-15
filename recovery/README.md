@@ -29,6 +29,9 @@ are committed downstream. It only removes nonempty string
 `encrypted_content` fields on direct reasoning input items; paginated
 requests are not rewritten. Portable Mode stores an empty marker keyed by
 thread UUID in Codex++ application state, outside the original rollout.
+If the marker cannot be written, the current recovered response is still
+returned. Subsequent requests may need recovery again until the state
+directory becomes writable.
 
 Recovery is intentionally not applied to explicitly identified subagent
 traffic, strict reasoning routes, or standalone compaction requests.

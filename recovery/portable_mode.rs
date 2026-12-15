@@ -52,6 +52,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn portable_marker_is_readable_by_a_new_process() {
+        const STATE_ENV: &str = "SWITCH_MULTIV2_PORTABLE_MODE_TEST_STATE";
+        const THREAD: &str = "019a0000-0000-7000-8000-000000000003";
+        if let Some(state) = std::env::var_os(STATE_ENV) {
+            assert!(is_portable(Path::new(&state), THREAD).unwrap());
+            return;
+        }
+
+        let state = tempfile::tempdir().unwrap();
+        mark_portable(state.path(), THREAD).unwrap();
+        let test_name = concat!(
+            module_path!(),
+            "::portable_marker_is_readable_by_a_new_process"
+        );
+        let test_name = test_name.split_once("::").unwrap().1;
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name])
+            .env(STATE_ENV, state.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+
+    #[test]
     fn marking_a_child_persists_without_marking_its_parent() {
         let state = tempfile::tempdir().unwrap();
         let child = "019A0000-0000-7000-8000-000000000001";

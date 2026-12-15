@@ -1,1 +1,1 @@
-recovery/*.patch whitespace=-blank-at-eol,-blank-at-eof
+recovery/*.patch text eol=lf whitespace=-blank-at-eol,-blank-at-eof
