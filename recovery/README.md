@@ -3,7 +3,7 @@
 The gateway target for spec #1 is Codex++ v2.9.12, commit
 `75b4f1acba1c8ad571a1757a2bf5d2d7e2f752c8` in
 `BigPizzaV3/CodexPlusPlus`. The AGPL-3.0 recovery overlay is separate from
-the MIT MultiAgent V2 extension. It is not a prebuilt installable package.
+the MIT MultiAgent V2 extension.
 
 ## Build and verify
 
@@ -37,5 +37,45 @@ recover arbitrary WebSocket failures or connection drops without a
 structured error. A replay stream must finish within the existing upstream
 buffer limits before it can be selected. This overlay adds no recovery logs.
 
-Producer-side plaintext capability, packaging and installer lifecycle,
-and full launcher-to-relay acceptance testing remain outside this overlay.
+The gateway sees the current Responses request and the selected relay for
+that request. Producer-side collaboration delivery also needs the effective
+child target before the parent model is given the collaboration tool schema.
+This overlay keeps the existing encrypted protocol for all targets.
+
+## Windows x64 package
+
+The launcher supports the exact official v2.9.12 Windows x64 executable.
+It verifies that executable and each release payload by SHA-256. Shut down
+the existing Codex++ process before switching launchers.
+
+Extract the complete package and double-click `Install-and-Launch.cmd`, or
+run the following in PowerShell 7. The package includes the prebuilt core
+and the independent extension directory. Rust and Node are needed only to
+build the package.
+
+```powershell
+.\Install-Recovery.ps1
+& "$env:LOCALAPPDATA\CodexPlusPlus\opaque-recovery\Recovery.ps1" -Action Launch
+```
+
+For a portable official installation, add `-InstallDir C:\path\to\official`
+to the first command. Run the installer from a new package to update. Run
+the installed `Recovery.ps1` with `-Action Rollback` to select the previous
+package or `-Action Uninstall` to clear the launcher selection. The official
+executable stays in place throughout. Cached recovery versions remain in
+the launcher's `versions` directory after uninstall.
+
+For standalone use, verify the extracted files against
+`recovery-package.json` and launch `codex-plus-plus.exe` from that directory.
+Keep `user_scripts` alongside the executable so Codex++ can discover the
+extension. The extension can also be installed separately through the
+Codex++ extension manager.
+
+To build from source, apply the overlay as above. In the upstream
+`apps/codex-plus-manager` directory run `npm ci` and `npm run vite:build`.
+From the upstream root run
+`cargo build --locked --release -p codex-plus-manager --bin codex-plus-plus`.
+Then run this repository's `recovery/Build-Package.ps1` with `-Source`
+pointing to the upstream checkout and `-Output` pointing to a new directory.
+`recovery/Test-Installer.ps1 -OfficialExe <path>` exercises the launcher
+lifecycle against an isolated copy of the verified official executable.
