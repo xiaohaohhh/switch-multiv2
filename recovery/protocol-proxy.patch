@@ -1,0 +1,393 @@
+diff --git a/crates/codex-plus-core/src/protocol_proxy.rs b/crates/codex-plus-core/src/protocol_proxy.rs
+index 0da967d..24e74ff 100644
+--- a/crates/codex-plus-core/src/protocol_proxy.rs
++++ b/crates/codex-plus-core/src/protocol_proxy.rs
+@@ -17,6 +17,9 @@ use crate::settings::{RelayProtocol, SettingsStore};
+ 
+ mod local_compaction;
+ mod responses_tool_retry;
++mod opaque_failure;
++mod portable_history;
++mod portable_mode;
+ 
+ pub const DEFAULT_PROTOCOL_PROXY_PORT: u16 = 57321;
+ 
+@@ -4447,6 +4450,195 @@ pub async fn open_responses_proxy_request_for_relay(
+ /// 拓展的失败重试（gateway.error）最多让同一个请求重发几次。
+ const EXTENSION_RETRY_LIMIT: usize = 3;
+ 
++async fn inspect_opaque_response(response: &mut UpstreamProxyResponse) -> Option<String> {
++    if matches!(response.status_code, 400 | 422) {
++        if response.buffered_body.is_none() {
++            let upstream = response.response.take()?;
++            let (body, restored) =
++                buffer_upstream_error_response(upstream, PROXY_AUTO_RETRY_ERROR_BODY_LIMIT).await;
++            response.response = Some(restored);
++            return opaque_error_code(&body);
++        }
++        return opaque_error_code(response.buffered_body.as_deref()?);
++    }
++    if response.is_success() && response.is_stream {
++        let bytes = response
++            .buffered_body
++            .as_deref()
++            .unwrap_or(&response.stream_prefix);
++        if let Some((false, code)) = opaque_stream_terminal(bytes) {
++            return code;
++        }
++    }
++    None
++}
++
++fn opaque_error_code(body: &[u8]) -> Option<String> {
++    if body.len() > PROXY_AUTO_RETRY_ERROR_BODY_LIMIT {
++        return None;
++    }
++    let payload: Value = serde_json::from_slice(body).ok()?;
++    payload.pointer("/error/code")?.as_str().map(str::to_owned)
++}
++
++fn opaque_stream_terminal(bytes: &[u8]) -> Option<(bool, Option<String>)> {
++    let mut offset = 0;
++    while let Some(end) = next_sse_boundary(bytes, offset) {
++        let block = std::str::from_utf8(&bytes[offset..end]).ok()?;
++        offset = end;
++        let payload = sse_block_json(block);
++        let event = payload.as_ref().and_then(|json| json["type"].as_str());
++        let fallback = sse_block_type(block);
++        match event.or(fallback.as_deref()) {
++            Some("response.completed") => return Some((true, None)),
++            Some("error" | "response.failed" | "response.incomplete") => {
++                let code = payload.as_ref().and_then(|json| {
++                    json.pointer("/response/error/code")
++                        .or_else(|| json.pointer("/error/code"))
++                        .or_else(|| json.get("code"))
++                        .and_then(Value::as_str)
++                });
++                return Some((false, code.map(str::to_owned)));
++            }
++            _ => {}
++        }
++    }
++    None
++}
++
++fn recovery_retry_after(response: &UpstreamProxyResponse) -> Option<Duration> {
++    response
++        .response
++        .as_ref()
++        .and_then(|upstream| exec_retry_after_duration(upstream.headers(), SystemTime::now()))
++}
++
++async fn verify_portable_response(response: &mut UpstreamProxyResponse) -> bool {
++    if !response.is_success() || response.wire_api != UpstreamWireApi::Responses {
++        return false;
++    }
++    if response.is_stream {
++        return response.buffered_body.as_deref().is_some_and(|body| {
++            opaque_stream_terminal(body).is_some_and(|(complete, _)| complete)
++        });
++    }
++    if response.buffered_body.is_none() {
++        let Some(upstream) = response.response.take() else {
++            return false;
++        };
++        let (body, restored) =
++            buffer_upstream_error_response(upstream, BUFFERED_STREAM_MAX_BYTES).await;
++        response.response = Some(restored);
++        return portable_json_response_completed(&body);
++    }
++    portable_json_response_completed(response.buffered_body.as_deref().unwrap_or_default())
++}
++
++fn portable_json_response_completed(body: &[u8]) -> bool {
++    body.len() <= BUFFERED_STREAM_MAX_BYTES
++        && serde_json::from_slice::<Value>(body).is_ok_and(|json| {
++            json["status"] == "completed" && json["error"].is_null()
++        })
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum OpaqueRecovery {
++    Disabled,
++    Observe,
++    Replay,
++}
++
++#[cfg(test)]
++mod opaque_gateway_tests {
++    use super::*;
++    use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::method};
++
++    const FAILURE: &str = "data: {\"type\":\"response.created\"}\n\n\
++        data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"invalid_encrypted_content\"}}}\n\n";
++    const COMPLETE: &str = "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n";
++
++    async fn send(server: &MockServer, thread: &str) -> UpstreamProxyResponse {
++        let forced = ForcedRelay {
++            relay: crate::settings::RelayProfile {
++                id: "opaque-fixture".to_string(),
++                protocol: RelayProtocol::Responses,
++                base_url: format!("{}/v1", server.uri()),
++                api_key: "fixture-only".to_string(),
++                ..Default::default()
++            },
++            upstream_model: None,
++            auto_retry: false,
++            gateway_retry: None,
++        };
++        let body = json!({
++            "model": "gpt-5.4",
++            "stream": true,
++            "input": [
++                {"type":"reasoning", "id":"rs_test", "summary":[], "encrypted_content":"fixture-opaque"},
++                {"type":"message", "role":"user", "content":[{"type":"input_text", "text":"fixture"}]}
++            ]
++        });
++        open_responses_proxy_request_for_relay(
++            &body.to_string(),
++            crate::settings::BackendSettings::default(),
++            forced,
++            None,
++            "/v1/responses",
++            ProxySessionHeaders { thread_id: Some(thread), ..Default::default() },
++            None,
++        ).await.unwrap()
++    }
++
++    #[tokio::test]
++    async fn portable_gateway_recovers_http_and_sse_and_reuses_thread_mode() {
++        for initial_is_stream in [false, true] {
++            let server = MockServer::start().await;
++            Mock::given(method("POST")).respond_with(move |request: &Request| {
++                let body: Value = serde_json::from_slice(&request.body).unwrap();
++                if body["input"][0]["encrypted_content"] == "fixture-opaque" {
++                    if initial_is_stream {
++                        ResponseTemplate::new(200).set_body_raw(FAILURE, "text/event-stream")
++                    } else {
++                        ResponseTemplate::new(400).set_body_json(json!({
++                            "error": {"code": "invalid_encrypted_content"}
++                        }))
++                    }
++                } else {
++                    ResponseTemplate::new(200).set_body_raw(COMPLETE, "text/event-stream")
++                }
++            }).mount(&server).await;
++            let thread = uuid::Uuid::new_v4().to_string();
++            assert_eq!(send(&server, &thread).await.read_body().await.unwrap(), COMPLETE.as_bytes());
++            assert_eq!(send(&server, &thread).await.read_body().await.unwrap(), COMPLETE.as_bytes());
++            let requests = server.received_requests().await.unwrap();
++            assert_eq!(requests.len(), 3);
++            let bodies: Vec<Value> = requests.iter().map(|request| serde_json::from_slice(&request.body).unwrap()).collect();
++            assert_eq!(bodies[0]["input"][0]["encrypted_content"], "fixture-opaque");
++            assert!(bodies[1]["input"][0].get("encrypted_content").is_none());
++            assert_eq!(bodies[1], bodies[2]);
++        }
++    }
++
++    #[tokio::test]
++    async fn portable_gateway_exhaustion_preserves_initial_stream() {
++        let server = MockServer::start().await;
++        Mock::given(method("POST")).respond_with(|request: &Request| {
++            let body: Value = serde_json::from_slice(&request.body).unwrap();
++            if body["input"][0]["encrypted_content"] == "fixture-opaque" {
++                ResponseTemplate::new(200).set_body_raw(FAILURE, "text/event-stream")
++            } else {
++                ResponseTemplate::new(400).set_body_json(json!({"error":{"code":"model_not_found"}}))
++            }
++        }).mount(&server).await;
++        let thread = uuid::Uuid::new_v4().to_string();
++        assert_eq!(send(&server, &thread).await.read_body().await.unwrap(), FAILURE.as_bytes());
++        let requests = server.received_requests().await.unwrap();
++        assert_eq!(requests.len(), 4);
++        assert!(requests[1..].windows(2).all(|pair| pair[0].body == pair[1].body));
++        assert!(!portable_mode::is_portable(&crate::paths::default_app_state_dir(), &thread).unwrap());
++    }
++}
++
+ #[allow(clippy::too_many_arguments)]
+ async fn open_responses_proxy_request_with_settings_and_user_agent(
+     body: &str,
+@@ -4494,9 +4686,34 @@ async fn open_responses_proxy_request_with_extensions(
+         // 拓展拒绝了这一步：不发给模型、也不进失败重试，直接回一个 Codex 能显示原因的错误。
+         return extension_rejected_response(&reason);
+     }
+-    let mut body = request_json.to_string();
++    let state_dir = crate::paths::default_app_state_dir();
++    let recovery = forced
++        .as_ref()
++        .filter(|forced| !forced.relay.strict_responses_reasoning)
++        .filter(|_| !is_responses_compact_proxy_path(request_path))
++        .filter(|_| !request_has_compaction_trigger(&request_json))
++        .and_then(|_| session_headers.thread_id)
++        .filter(|_| {
++            !session_headers.client_identity.iter().any(|(name, _)| {
++                matches!(name.as_str(), "x-codex-parent-thread-id" | "x-openai-subagent")
++            })
++        })
++        .and_then(|thread| {
++            Some((
++                thread,
++                portable_mode::is_portable(&state_dir, thread).ok()?,
++                portable_history::portable_history(&request_json)?.to_string(),
++            ))
++        });
++    let mut body = recovery.as_ref().filter(|(_, known, _)| *known)
++        .map_or_else(|| request_json.to_string(), |(_, _, portable)| portable.clone());
+     let mut attempt = 0;
+     loop {
++        let mode = if recovery.is_some() {
++            OpaqueRecovery::Observe
++        } else {
++            OpaqueRecovery::Disabled
++        };
+         let mut response = Box::pin(open_responses_proxy_request_once(
+             &body,
+             settings.clone(),
+@@ -4506,8 +4723,45 @@ async fn open_responses_proxy_request_with_extensions(
+             session_headers,
+             live_request_id,
+             forced.clone(),
++            mode,
+         ))
+         .await?;
++        if let Some((thread, false, portable)) = recovery.as_ref()
++            && response.wire_api == UpstreamWireApi::Responses
++        {
++            let code = inspect_opaque_response(&mut response).await;
++            let failure = if response.is_success() {
++                opaque_failure::Failure::Stream { code: code.as_deref() }
++            } else {
++                opaque_failure::Failure::Http { status: response.status_code, code: code.as_deref() }
++            };
++            let mut budget = opaque_failure::RecoveryBudget::default();
++            let mut retry_after = recovery_retry_after(&response);
++            while budget.reserve(failure) {
++                if let Some(delay) = retry_after.take() {
++                    if delay > PROXY_AUTO_RETRY_MAX_DELAY {
++                        return Ok(response);
++                    }
++                    tokio::time::sleep(delay).await;
++                }
++                if let Ok(mut replay) = Box::pin(open_responses_proxy_request_once(
++                    portable, settings.clone(), original_user_agent, request_path,
++                    beta_features, session_headers, None, forced.clone(), OpaqueRecovery::Replay,
++                )).await {
++                    if verify_portable_response(&mut replay).await {
++                        return if portable_mode::mark_portable(&state_dir, thread).is_ok() {
++                            Ok(replay)
++                        } else {
++                            Ok(response)
++                        };
++                    }
++                    retry_after = recovery_retry_after(&replay);
++                }
++            }
++            if code.as_deref() == Some("invalid_encrypted_content") {
++                return Ok(response);
++            }
++        }
+         if response.is_success() || attempt >= EXTENSION_RETRY_LIMIT {
+             return Ok(response);
+         }
+@@ -4517,7 +4771,13 @@ async fn open_responses_proxy_request_with_extensions(
+                 attempt += 1;
+                 if let Some(model) = decision.model {
+                     request_json["model"] = json!(model);
+-                    body = request_json.to_string();
++                    body = if recovery.as_ref().is_some_and(|(_, known, _)| *known) {
++                        portable_history::portable_history(&request_json)
++                            .unwrap_or_else(|| request_json.clone())
++                            .to_string()
++                    } else {
++                        request_json.to_string()
++                    };
+                 }
+                 tokio::time::sleep(decision.delay).await;
+             }
+@@ -4558,6 +4818,7 @@ async fn open_responses_proxy_request_once(
+     session_headers: ProxySessionHeaders<'_>,
+     live_request_id: Option<&str>,
+     forced: Option<ForcedRelay>,
++    opaque_recovery: OpaqueRecovery,
+ ) -> anyhow::Result<UpstreamProxyResponse> {
+     // 拓展可以用 gateway.replaces 关掉内置的推理折叠、本地压缩、exec 适配，自己在 upstream 段里做。
+     set_message_phase_fill(
+@@ -4711,7 +4972,8 @@ async fn open_responses_proxy_request_once(
+         .is_some_and(|scope| scope.has_more_candidates);
+     // 「请求避震」默认关闭，开着才有状态。拓展用 gateway.replaces 关掉了它：上游错误原样交回，
+     // 要不要重发交给拓展的 gateway.error。
+-    let mut auto_retry = if forced.as_ref().is_some_and(|forced| !forced.auto_retry)
++    let mut auto_retry = if opaque_recovery == OpaqueRecovery::Replay
++        || forced.as_ref().is_some_and(|forced| !forced.auto_retry)
+         || crate::extension_gateway::builtin_replaced("builtin:auto-retry")
+     {
+         None
+@@ -4960,7 +5222,8 @@ async fn open_responses_proxy_request_once(
+         // 别家签发的加密内容（#2777）：只在发往真实上游时处理（网关那一跳由网关自己处理）；
+         // 「严格推理历史」的约定是认证失败不降级，开着时不动。
+         // 拓展用 gateway.replaces 关掉 builtin:foreign-reasoning 时同样不动：加密项原样发出，拒收也不重发。
+-        let foreign_reasoning_handled = wire_api == UpstreamWireApi::Responses
++        let foreign_reasoning_handled = opaque_recovery == OpaqueRecovery::Disabled
++            && wire_api == UpstreamWireApi::Responses
+             && !via_gateway
+             && !relay.strict_responses_reasoning
+             && !crate::extension_gateway::builtin_replaced("builtin:foreign-reasoning");
+@@ -4969,7 +5232,8 @@ async fn open_responses_proxy_request_once(
+         let foreign_scope = foreign_reasoning_scope(&relay, official_credential.as_ref());
+         // #3533：若该上游 scope 曾明确拒收过当前外来压缩检查点，用按 scope 隔离的缓存交接提前替换；
+         // 切回原签发上游（未拒收过）时绝不提前替换原生 checkpoint。
+-        if crate::foreign_compaction_handoff::has_foreign_compaction(&upstream_body)
++        if opaque_recovery == OpaqueRecovery::Disabled
++            && crate::foreign_compaction_handoff::has_foreign_compaction(&upstream_body)
+             && let Some(thread_id) = crate::foreign_compaction_handoff::extract_thread_id(
+                 session_headers.thread_id,
+                 session_headers.session_id,
+@@ -5335,7 +5599,8 @@ async fn open_responses_proxy_request_once(
+         // 各家拒收的状态码不一，4xx 都看，但只认错误体里的措辞。
+         // #2917：上游说推理项的 content 必须为空（别家转换回来的明文思考），清空后对同一候选重发一次。
+         // #3533：上游明确拒收外来压缩检查点，从本机可见 rollout 生成文字交接并重试一次。
+-        let foreign_compaction_possible = !foreign_compaction_handoff_retried
++        let foreign_compaction_possible = opaque_recovery == OpaqueRecovery::Disabled
++            && !foreign_compaction_handoff_retried
+             && wire_api == UpstreamWireApi::Responses
+             && crate::foreign_compaction_handoff::has_foreign_compaction(&upstream_body);
+         let foreign_rejection_possible = foreign_retries < crate::foreign_reasoning::MAX_RETRIES
+@@ -5928,7 +6193,8 @@ async fn open_responses_proxy_request_once(
+         // （ChatGPT 后端、Grok 等先回 200 和 response.created，再发 response.failed / error）。
+         // 只要还没提交给 Codex，同样改写请求后对同一候选重发；没开「请求避震」时也为这两类预读，
+         // 但只按住生命周期事件，不拖慢推理摘要、正文等内容的转发。
+-        let foreign_compaction_stream_watch = !foreign_compaction_handoff_retried
++        let foreign_compaction_stream_watch = opaque_recovery == OpaqueRecovery::Disabled
++            && !foreign_compaction_handoff_retried
+             && wire_api == UpstreamWireApi::Responses
+             && crate::foreign_compaction_handoff::has_foreign_compaction(&upstream_body);
+         let foreign_stream_watch = foreign_reasoning_handled
+@@ -5938,7 +6204,8 @@ async fn open_responses_proxy_request_once(
+             && !reasoning_content_retried
+             && crate::foreign_reasoning::has_reasoning_content(&upstream_body);
+         // 只在直连中转时启用：经网关转发的请求由网关那一跳处理，官方账号成员不会这样拒收。
+-        let tool_rejection_watch = !via_gateway && !official_member && tool_retry.can_retry();
++        let tool_rejection_watch = opaque_recovery != OpaqueRecovery::Replay
++            && !via_gateway && !official_member && tool_retry.can_retry();
+         let mut stream_prefix = Vec::new();
+         if is_stream
+             && (200..300).contains(&status_code)
+@@ -5946,8 +6213,7 @@ async fn open_responses_proxy_request_once(
+             && !is_compaction_request
+             && !experimental_local_compaction
+             && !exec_adapted
+-            && auto_retry.is_some()
+-            && buffered_mode
++            && (opaque_recovery == OpaqueRecovery::Replay || (auto_retry.is_some() && buffered_mode))
+         {
+             match read_responses_stream_for_buffering(&mut upstream, live_request_id).await {
+                 BufferedResponsesStream::Complete {
+@@ -6114,6 +6380,7 @@ async fn open_responses_proxy_request_once(
+             && !experimental_local_compaction
+             && !exec_adapted
+             && (auto_retry.is_some()
++                || opaque_recovery == OpaqueRecovery::Observe
+                 || foreign_compaction_stream_watch
+                 || foreign_stream_watch
+                 || reasoning_content_watch

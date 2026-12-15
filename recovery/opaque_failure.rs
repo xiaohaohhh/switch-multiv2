@@ -2,6 +2,7 @@
 
 const MAX_RECOVERY_ATTEMPTS: u8 = 3;
 
+#[derive(Clone, Copy)]
 pub enum Failure<'a> {
     Http { status: u16, code: Option<&'a str> },
     Stream { code: Option<&'a str> },
