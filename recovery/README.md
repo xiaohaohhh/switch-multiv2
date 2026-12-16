@@ -46,6 +46,17 @@ that request. Producer-side collaboration delivery also needs the effective
 child target before the parent model is given the collaboration tool schema.
 This overlay keeps the existing encrypted protocol for all targets.
 
+## Optional Codex runtime plaintext patch
+
+For an OpenAI parent calling a child that is explicitly known not to support
+OpenAI encrypted collaboration arguments, apply
+`recovery/codex-v2-plaintext.patch` to the matching OpenAI Codex source checkout
+and launch that patched runtime with `CODEX_V2_PLAINTEXT=1`. The patch changes
+both the `spawn_agent`, `send_message`, and `followup_task` schemas and their
+delivery path. Without the environment variable, encrypted delivery remains
+unchanged. Unknown targets must keep the variable unset; the Codex++ gateway
+cannot safely infer a child's capability.
+
 ## Windows x64 package
 
 The launcher supports the exact official v2.9.12 Windows x64 executable.
