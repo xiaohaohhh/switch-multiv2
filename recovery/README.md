@@ -57,6 +57,10 @@ delivery path. Without the environment variable, encrypted delivery remains
 unchanged. Unknown targets must keep the variable unset; the Codex++ gateway
 cannot safely infer a child's capability.
 
+Run `recovery/Test-CodexPlaintext.ps1 -Source <clean Codex checkout>` to verify
+application, formatting, and reversible cleanup. The test refuses a dirty
+checkout and never changes the source after a successful run.
+
 ## Windows x64 package
 
 The launcher supports the exact official v2.9.12 Windows x64 executable.
