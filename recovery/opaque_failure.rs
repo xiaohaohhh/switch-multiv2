@@ -20,8 +20,10 @@ impl RecoveryBudget {
             Failure::Http {
                 status: 400 | 422,
                 code: Some("invalid_encrypted_content")
+                    | Some("encrypted_function_output_invalid")
             } | Failure::Stream {
                 code: Some("invalid_encrypted_content")
+                    | Some("encrypted_function_output_invalid")
             }
         );
         if !supported || self.reserved >= MAX_RECOVERY_ATTEMPTS {
@@ -71,11 +73,19 @@ mod tests {
             Some("model_not_found"),
             Some("stream_incomplete"),
             Some("foreign_compaction_checkpoint"),
-            Some("encrypted_function_output_invalid"),
             Some("wrapped: invalid_encrypted_content"),
         ] {
             assert!(!budget.reserve(Failure::Stream { code }));
         }
+        let mut function_output_budget = RecoveryBudget::default();
+        for _ in 0..3 {
+            assert!(function_output_budget.reserve(Failure::Stream {
+                code: Some("encrypted_function_output_invalid"),
+            }));
+        }
+        assert!(!function_output_budget.reserve(Failure::Stream {
+            code: Some("encrypted_function_output_invalid"),
+        }));
         for _ in 0..3 {
             assert!(budget.reserve(Failure::Stream {
                 code: Some("invalid_encrypted_content"),
