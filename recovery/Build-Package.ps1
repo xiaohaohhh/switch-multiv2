@@ -1,12 +1,14 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)] [string] $Source,
-    [Parameter(Mandatory)] [string] $Output
+    [Parameter(Mandatory)] [string] $Output,
+    [Parameter(Mandatory)] [string] $OfficialExe
 )
 
 $ErrorActionPreference = 'Stop'
 $commit = '75b4f1acba1c8ad571a1757a2bf5d2d7e2f752c8'
 $root = (Resolve-Path -LiteralPath $Source).ProviderPath
+$officialPath = (Resolve-Path -LiteralPath $OfficialExe).ProviderPath
 $revision = git -C $root rev-parse HEAD
 if ($LASTEXITCODE -ne 0 -or $revision -ne $commit) { throw 'Unexpected upstream revision.' }
 git -C $root apply --reverse --check (Join-Path $PSScriptRoot 'protocol-proxy.patch')
@@ -14,6 +16,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Build source must include the recovery overlay
 $core = Join-Path $root 'target/release/codex-plus-plus.exe'
 if (-not (Test-Path -LiteralPath $core -PathType Leaf)) { throw 'Release executable is missing.' }
 if (Test-Path -LiteralPath $Output) { throw 'Output must be a new directory.' }
+$officialHash = (Get-FileHash -LiteralPath $officialPath -Algorithm SHA256).Hash
 
 $extension = Join-Path (Split-Path -Parent $PSScriptRoot) 'extension'
 $package = (New-Item -ItemType Directory -Path $Output).FullName
@@ -42,6 +45,6 @@ foreach ($file in Get-ChildItem -LiteralPath $package -File -Recurse | Sort-Obje
     codexVersion = '2.9.12'
     upstreamCommit = $commit
     platform = 'windows-x64'
-    officialExeSha256 = '12BAB4AFAEC864EED6098941DDF18C514962DDD8191F9EEF564FF264F7CB8B8A'
+    officialExeSha256 = $officialHash
     files = $hashes
 } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $package 'recovery-package.json') -Encoding utf8

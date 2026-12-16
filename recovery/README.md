@@ -80,6 +80,9 @@ To build from source, apply the overlay as above. In the upstream
 From the upstream root run
 `cargo build --locked --release -p codex-plus-manager --bin codex-plus-plus`.
 Then run this repository's `recovery/Build-Package.ps1` with `-Source`
-pointing to the upstream checkout and `-Output` pointing to a new directory.
+pointing to the upstream checkout, `-OfficialExe` pointing to the untouched
+official executable, and `-Output` pointing to a new directory. The package
+records the official executable's SHA-256 and the installer verifies that exact
+file before switching launchers.
 `recovery/Test-Installer.ps1 -OfficialExe <path>` exercises the launcher
 lifecycle against an isolated copy of the verified official executable.
