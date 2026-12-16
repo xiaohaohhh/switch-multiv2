@@ -1,5 +1,5 @@
 diff --git a/crates/codex-plus-core/src/protocol_proxy.rs b/crates/codex-plus-core/src/protocol_proxy.rs
-index 0da967d..3030c85 100644
+index 0da967d..2186914 100644
 --- a/crates/codex-plus-core/src/protocol_proxy.rs
 +++ b/crates/codex-plus-core/src/protocol_proxy.rs
 @@ -17,6 +17,9 @@ use crate::settings::{RelayProtocol, SettingsStore};
@@ -442,3 +442,11 @@ index 0da967d..3030c85 100644
                  || foreign_compaction_stream_watch
                  || foreign_stream_watch
                  || reasoning_content_watch
+@@ -6125,6 +6401,7 @@ async fn open_responses_proxy_request_once(
+             let attempt_commit_policy = match auto_retry.as_ref() {
+                 Some(retry) if retry.remaining > 0 => commit_policy,
+                 Some(_) => commit_policy.without_retry_budget(),
++                None if opaque_recovery == OpaqueRecovery::Observe => commit_policy,
+                 None => StreamStartCommitPolicy::pre_output_only(),
+             };
+             match peek_responses_stream_start(
