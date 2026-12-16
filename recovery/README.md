@@ -25,9 +25,10 @@ stream bytes and that the relay receives the same portable body each time.
 
 The overlay accepts the exact `invalid_encrypted_content` code from an
 HTTP 400/422 response or a structured Responses SSE failure before any bytes
-are committed downstream. It only removes nonempty string
-`encrypted_content` fields on direct reasoning input items; paginated
-requests are not rewritten. Portable Mode stores an empty marker keyed by
+are committed downstream. It removes nonempty string `encrypted_content`
+fields on direct reasoning input items and opaque `encrypted_content` parts
+nested in `function_call_output.output[]`; visible tool text, images, and audio
+remain. Paginated requests are not rewritten. Portable Mode stores an empty marker keyed by
 thread UUID in Codex++ application state, outside the original rollout.
 If the marker cannot be written, the current recovered response is still
 returned. Subsequent requests may need recovery again until the state
