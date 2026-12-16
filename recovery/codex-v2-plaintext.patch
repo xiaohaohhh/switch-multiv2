@@ -55,7 +55,7 @@ index 04e0d85..cbe4d6a 100644
          (
              "agent_type".to_string(),
 diff --git a/codex-rs/core/src/tools/handlers/multi_agents_v2.rs b/codex-rs/core/src/tools/handlers/multi_agents_v2.rs
-index 14ddd1e..e1a2fba 100644
+index 14ddd1e..5d0d0c7 100644
 --- a/codex-rs/core/src/tools/handlers/multi_agents_v2.rs
 +++ b/codex-rs/core/src/tools/handlers/multi_agents_v2.rs
 @@ -54,11 +54,13 @@ fn agent_message_from_tool(
@@ -63,12 +63,15 @@ index 14ddd1e..e1a2fba 100644
      source: &crate::tools::context::ToolCallSource,
  ) -> AgentMessage {
 -    if matches!(
+-        source,
+-        crate::tools::context::ToolCallSource::DirectPlaintextMessage
+-            | crate::tools::context::ToolCallSource::CodeMode { .. }
+-    ) {
 +    if super::multi_agents_spec::plaintext_agent_messages_enabled()
 +        || matches!(
-         source,
-         crate::tools::context::ToolCallSource::DirectPlaintextMessage
-             | crate::tools::context::ToolCallSource::CodeMode { .. }
--    ) {
++            source,
++            crate::tools::context::ToolCallSource::DirectPlaintextMessage
++                | crate::tools::context::ToolCallSource::CodeMode { .. }
 +        )
 +    {
          AgentMessage::Plaintext(message)
