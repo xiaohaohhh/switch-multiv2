@@ -68,7 +68,9 @@ For the complete configuration-backed implementation, apply
 on each inter-agent communication for replay stability, and renders opted-in
 plaintext tasks as ordinary user messages. Run
 `recovery/Test-CodexMessageDelivery.ps1 -Source <clean Codex checkout>` to
-verify reversible application. The default remains `encrypted`.
+verify reversible application. The full patch is pinned to Codex base revision
+`065e18b04021008e2e7d504db8dc50275f589f73`; unknown revisions fail closed. The
+default remains `encrypted`.
 
 ## Windows x64 package
 
