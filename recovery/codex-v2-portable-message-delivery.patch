@@ -1,8 +1,176 @@
+diff --git a/codex-rs/core/config.schema.json b/codex-rs/core/config.schema.json
+index 0e741b61..34cc9467 100644
+--- a/codex-rs/core/config.schema.json
++++ b/codex-rs/core/config.schema.json
+@@ -741,6 +741,14 @@
+       },
+       "type": "object"
+     },
++    "CollaborationTransport": {
++      "description": "Transport accepted by the effective recipient provider for collaboration messages.",
++      "enum": [
++        "encrypted",
++        "plaintext"
++      ],
++      "type": "string"
++    },
+     "ComputerUseConfigToml": {
+       "additionalProperties": false,
+       "properties": {
+@@ -3027,6 +3035,14 @@
+       "additionalProperties": false,
+       "description": "Overrides for the optional API features supported by a custom provider.",
+       "properties": {
++        "collaboration_transport": {
++          "allOf": [
++            {
++              "$ref": "#/definitions/CollaborationTransport"
++            }
++          ],
++          "description": "Explicit collaboration argument transport. Omission retains encrypted delivery."
++        },
+         "external_web_access": {
+           "description": "Whether hosted web search may access the live web.",
+           "type": "boolean"
+@@ -3187,6 +3203,25 @@
+       },
+       "type": "object"
+     },
++    "MultiAgentMessageDelivery": {
++      "description": "Legacy visibility preference for multi-agent V2 plaintext preparation tools. Actual transport is authorized by the resolved recipient provider capability.",
++      "oneOf": [
++        {
++          "description": "Retain the native encrypted tools.",
++          "enum": [
++            "encrypted"
++          ],
++          "type": "string"
++        },
++        {
++          "description": "Also expose preparation tools. This setting never authorizes a recipient whose effective provider lacks an explicit plaintext capability.",
++          "enum": [
++            "plaintext"
++          ],
++          "type": "string"
++        }
++      ]
++    },
+     "MultiAgentV2ConfigToml": {
+       "additionalProperties": false,
+       "properties": {
+@@ -3237,6 +3272,14 @@
+           ],
+           "description": "Use a session-scoped remote board instead of local storage."
+         },
++        "message_delivery": {
++          "allOf": [
++            {
++              "$ref": "#/definitions/MultiAgentMessageDelivery"
++            }
++          ],
++          "description": "Legacy preparation-tool visibility preference. Defaults to `encrypted`. Recipient capabilities independently authorize plaintext transport."
++        },
+         "min_wait_timeout_ms": {
+           "format": "int64",
+           "maximum": 3600000.0,
+@@ -8596,4 +8639,4 @@
+   },
+   "title": "ConfigToml",
+   "type": "object"
+-}
+\ No newline at end of file
++}
+diff --git a/codex-rs/core/src/agent/control.rs b/codex-rs/core/src/agent/control.rs
+index 541eedbb..43f47d96 100644
+--- a/codex-rs/core/src/agent/control.rs
++++ b/codex-rs/core/src/agent/control.rs
+@@ -279,6 +279,18 @@ impl LocalAgentControl {
+             if !communication.trigger_turn && !threads.contains_key(&agent_id) {
+                 let _membership = self.runtime.admit_start()?;
+                 self.runtime.ensure_agent_known(agent_id)?;
++                if communication.portable_plaintext
++                    && !self
++                        .runtime
++                        .registry
++                        .evicted_environments(agent_id)
++                        .is_some_and(|cached| cached.plaintext_collaboration)
++                {
++                    return Err(CodexErr::InvalidRequest(
++                        "Recipient no longer explicitly accepts plaintext collaboration"
++                            .to_string(),
++                    ));
++                }
+                 let submission_id = uuid::Uuid::now_v7().to_string();
+                 self.runtime.mailboxes.enqueue(
+                     agent_id,
 diff --git a/codex-rs/core/src/agent/control/api.rs b/codex-rs/core/src/agent/control/api.rs
-index 0426ca39..a36c20b3 100644
+index 0426ca39..485692d6 100644
 --- a/codex-rs/core/src/agent/control/api.rs
 +++ b/codex-rs/core/src/agent/control/api.rs
-@@ -88,7 +88,12 @@ impl AgentControl for LocalAgentControl {
+@@ -13,6 +13,7 @@ use crate::agent::api::DeliveryReceipt;
+ use crate::agent::api::SendRequest;
+ use crate::agent::api::SpawnRequest;
+ use crate::agent::types::AgentExecutionGuard;
++use crate::agent::types::AgentMessage;
+ use crate::agent::types::LiveAgent;
+ use crate::agent::types::MessageDeliveryMode;
+ use crate::agent_communication::AgentCommunicationContext;
+@@ -20,6 +21,7 @@ use crate::agent_communication::AgentCommunicationKind;
+ use crate::codex_thread::GuardianRootSnapshot;
+ use crate::codex_thread::ThreadConfigSnapshot;
+ use crate::rollout_budget::RolloutBudgetReminder;
++use codex_features::MultiAgentMessageDelivery;
+ use codex_protocol::AgentPath;
+ use codex_protocol::SessionId;
+ use codex_protocol::ThreadId;
+@@ -32,6 +34,31 @@ use codex_rollout_trace::ThreadTraceContext;
+ use futures::future::BoxFuture;
+ use std::collections::HashSet;
+ 
++impl LocalAgentControl {
++    pub(crate) fn collaboration_target_path(&self, target: ThreadId) -> Option<AgentPath> {
++        self.runtime
++            .registry
++            .agent_metadata_for_thread(target)?
++            .agent_path
++    }
++
++    pub(crate) async fn plaintext_collaboration_target(&self, target: ThreadId) -> Result<bool> {
++        let state = self.runtime.upgrade()?;
++        if let Ok(thread) = state.get_thread(target).await {
++            return Ok(thread
++                .session
++                .get_config()
++                .await
++                .requires_plaintext_collaboration());
++        }
++        Ok(self
++            .runtime
++            .registry
++            .evicted_environments(target)
++            .is_some_and(|retained| retained.plaintext_collaboration))
++    }
++}
++
+ impl AgentControl for LocalAgentControl {
+     fn identity(&self) -> SessionId {
+         self.session_id()
+@@ -70,6 +97,14 @@ impl AgentControl for LocalAgentControl {
+             let input = match input {
+                 AgentInput::UserInput(input) => SpawnInitialInput::UserInput(input),
+                 AgentInput::Message { message, mode } => {
++                    if matches!(&message, AgentMessage::PortablePlaintext(_))
++                        && !config.requires_plaintext_collaboration()
++                    {
++                        return Err(CodexErr::InvalidRequest(
++                            "Recipient no longer explicitly accepts plaintext collaboration"
++                                .to_string(),
++                        ));
++                    }
+                     if mode != MessageDeliveryMode::TriggerTurn {
+                         return Err(CodexErr::InvalidRequest(
+                             "spawn input must start the child turn".to_string(),
+@@ -88,7 +123,16 @@ impl AgentControl for LocalAgentControl {
                              CodexErr::InvalidRequest("spawn input needs a child path".to_string())
                          })?;
                      SpawnInitialInput::InterAgentCommunication(
@@ -11,33 +179,58 @@ index 0426ca39..a36c20b3 100644
 +                            author,
 +                            recipient,
 +                            mode,
-+                            config.multi_agent_v2.message_delivery,
++                            if config.requires_plaintext_collaboration() {
++                                MultiAgentMessageDelivery::Plaintext
++                            } else {
++                                MultiAgentMessageDelivery::Encrypted
++                            },
 +                        ),
                          AgentCommunicationContext::new(AgentCommunicationKind::Spawn, caller),
                      )
                  }
-@@ -138,6 +143,9 @@ impl AgentControl for LocalAgentControl {
-                             "target agent is missing an agent_path".to_string(),
-                         )
-                     })?;
-+                    // Capture the delivery policy before `resume_config` is moved into the
-+                    // optional reload below.
-+                    let message_delivery = resume_config.multi_agent_v2.message_delivery;
-                     // Cold-restored children still reload lazily on any message. Only
+@@ -120,6 +164,7 @@ impl AgentControl for LocalAgentControl {
+                     (receiver.unwrap_or_default(), submission_id)
+                 }
+                 AgentInput::Message { message, mode } => {
++                    let require_plaintext = matches!(&message, AgentMessage::PortablePlaintext(_));
+                     let receiver = self.runtime.ensure_agent_known(target)?;
+                     let author = self
+                         .runtime
+@@ -142,8 +187,9 @@ impl AgentControl for LocalAgentControl {
                      // locally evicted recipients can retain mail without reloading.
                      // Loaded recipients go straight to delivery, which rejects sends
-@@ -151,7 +159,8 @@ impl AgentControl for LocalAgentControl {
+                     // racing an in-progress eviction when it acquires the residency pin.
++                    let is_loaded = self.runtime.upgrade()?.get_thread(target).await.is_ok();
+                     let _residency_pin = if mode == MessageDeliveryMode::TriggerTurn
+-                        || (self.runtime.upgrade()?.get_thread(target).await.is_err()
++                        || (!is_loaded
+                             && self.runtime.registry.evicted_environments(target).is_none())
+                     {
+                         self.ensure_v2_agent_loaded(resume_config, target, /*parent*/ None)
+@@ -151,7 +197,20 @@ impl AgentControl for LocalAgentControl {
                      } else {
                          None
                      };
 -                    let communication = message.into_communication(author, receiver_path, mode);
++                    let accepts_plaintext = self.plaintext_collaboration_target(target).await?;
++                    if require_plaintext && !accepts_plaintext {
++                        return Err(CodexErr::InvalidRequest(
++                            "Recipient no longer explicitly accepts plaintext collaboration"
++                                .to_string(),
++                        ));
++                    }
++                    let message_delivery = if accepts_plaintext {
++                        MultiAgentMessageDelivery::Plaintext
++                    } else {
++                        MultiAgentMessageDelivery::Encrypted
++                    };
 +                    let communication =
 +                        message.into_communication(author, receiver_path, mode, message_delivery);
                      let kind = match mode {
                          MessageDeliveryMode::QueueOnly => {
                              start_options.parent_turn_id = None;
 diff --git a/codex-rs/core/src/agent/control/delivery.rs b/codex-rs/core/src/agent/control/delivery.rs
-index 0cc53aea..e52981b4 100644
+index 0cc53aea..b81e7a42 100644
 --- a/codex-rs/core/src/agent/control/delivery.rs
 +++ b/codex-rs/core/src/agent/control/delivery.rs
 @@ -5,6 +5,7 @@ use crate::agent::types::MessageDeliveryMode;
@@ -56,7 +249,16 @@ index 0cc53aea..e52981b4 100644
      ) -> InterAgentCommunication {
          let trigger_turn = mode == MessageDeliveryMode::TriggerTurn;
          match self {
-@@ -38,7 +40,22 @@ impl AgentMessage {
+@@ -24,7 +26,7 @@ impl AgentMessage {
+                 message,
+                 trigger_turn,
+             ),
+-            Self::Plaintext(message) => {
++            Self::Plaintext(message) | Self::PortablePlaintext(message) => {
+                 let message_type = match mode {
+                     MessageDeliveryMode::QueueOnly => InterAgentMessageType::Message,
+                     MessageDeliveryMode::TriggerTurn => InterAgentMessageType::NewTask,
+@@ -38,7 +40,26 @@ impl AgentMessage {
                  .render()
                  .into_text()
                  .unwrap_or_default();
@@ -73,15 +275,311 @@ index 0cc53aea..e52981b4 100644
 +                            trigger_turn,
 +                        )
 +                    }
-+                    MultiAgentMessageDelivery::Encrypted => {
-+                        InterAgentCommunication::new(author, recipient, Vec::new(), content, trigger_turn)
-+                    }
++                    MultiAgentMessageDelivery::Encrypted => InterAgentCommunication::new(
++                        author,
++                        recipient,
++                        Vec::new(),
++                        content,
++                        trigger_turn,
++                    ),
 +                }
              }
          }
      }
+diff --git a/codex-rs/core/src/agent/control/residency.rs b/codex-rs/core/src/agent/control/residency.rs
+index fb86e5a1..5611462e 100644
+--- a/codex-rs/core/src/agent/control/residency.rs
++++ b/codex-rs/core/src/agent/control/residency.rs
+@@ -80,6 +80,11 @@ impl ThreadManagerState {
+             // Preserve configured bindings across eviction without retaining turn-only attachments.
+             // Raw bindings keep the original pending owner configuration alive.
+             let environments = EvictedEnvironments {
++                plaintext_collaboration: thread
++                    .session
++                    .get_config()
++                    .await
++                    .requires_plaintext_collaboration(),
+                 selections: thread.environment_selections().await,
+                 bindings: thread
+                     .session
+diff --git a/codex-rs/core/src/agent/control_tests.rs b/codex-rs/core/src/agent/control_tests.rs
+index 86eaf38a..f0393efd 100644
+--- a/codex-rs/core/src/agent/control_tests.rs
++++ b/codex-rs/core/src/agent/control_tests.rs
+@@ -1095,6 +1095,246 @@ async fn ensure_v2_child_loaded_preserves_evicted_parent_authority() {
+     check_v2_agent_reload(V2ReloadRoute::NestedParent).await;
+ }
+ 
++#[tokio::test]
++async fn v2_send_uses_receiver_delivery_policy_for_loaded_and_evicted_children() {
++    use codex_features::MultiAgentMessageDelivery;
++
++    for receiver_policy in [
++        MultiAgentMessageDelivery::Encrypted,
++        MultiAgentMessageDelivery::Plaintext,
++    ] {
++        let (home, mut config) = test_config().await;
++        config.features.enable(Feature::MultiAgentV2).unwrap();
++        config.features.enable(Feature::Sqlite).unwrap();
++        config.multi_agent_v2.message_delivery = match receiver_policy {
++            MultiAgentMessageDelivery::Encrypted => MultiAgentMessageDelivery::Plaintext,
++            MultiAgentMessageDelivery::Plaintext => MultiAgentMessageDelivery::Encrypted,
++        };
++        config.model_provider.capabilities =
++            Some(codex_model_provider_info::ModelProviderCapabilities {
++                collaboration_transport: Some(match config.multi_agent_v2.message_delivery {
++                    MultiAgentMessageDelivery::Encrypted => {
++                        codex_model_provider_info::CollaborationTransport::Encrypted
++                    }
++                    MultiAgentMessageDelivery::Plaintext => {
++                        codex_model_provider_info::CollaborationTransport::Plaintext
++                    }
++                }),
++                ..Default::default()
++            });
++        let mut receiver_provider = config.model_provider.clone();
++        receiver_provider.capabilities =
++            Some(codex_model_provider_info::ModelProviderCapabilities {
++                collaboration_transport: Some(match receiver_policy {
++                    MultiAgentMessageDelivery::Encrypted => {
++                        codex_model_provider_info::CollaborationTransport::Encrypted
++                    }
++                    MultiAgentMessageDelivery::Plaintext => {
++                        codex_model_provider_info::CollaborationTransport::Plaintext
++                    }
++                }),
++                ..Default::default()
++            });
++        config
++            .model_providers
++            .insert("receiver".to_string(), receiver_provider.clone());
++        let harness = AgentControlHarness::new_with_config(home, config).await;
++        let (parent_id, parent) = harness.start_paginated_thread().await;
++        let control = parent
++            .session
++            .services
++            .local_agent_runtime
++            .control(parent.session.session_id());
++        assert!(
++            !control
++                .plaintext_collaboration_target(ThreadId::default())
++                .await
++                .unwrap()
++        );
++        let mut child_config = harness.config.clone();
++        child_config.multi_agent_v2.message_delivery = receiver_policy;
++        child_config.model_provider_id = "receiver".to_string();
++        child_config.model_provider = receiver_provider;
++        let child = spawn_v2_reload_test_child(&control, child_config, &parent, "worker").await;
++        let child_id = child.thread_id;
++        let thread = harness.manager.get_thread(child_id).await.unwrap();
++        let request = || SendRequest {
++            caller: parent_id,
++            target: AgentTarget::Id(child_id),
++            resume_config: harness.config.clone(),
++            input: AgentInput::Message {
++                message: AgentMessage::Plaintext("receiver policy probe".to_string()),
++                mode: MessageDeliveryMode::QueueOnly,
++            },
++            start_options: Default::default(),
++        };
++        let portable_probe = || {
++            InterAgentCommunication::new_portable_plaintext(
++                AgentPath::root(),
++                child.metadata.agent_path.clone().unwrap(),
++                Vec::new(),
++                "stale bound probe".to_string(),
++                false,
++            )
++        };
++
++        control.send(request()).await.unwrap();
++        let communication = harness
++            .manager
++            .captured_ops()
++            .into_iter()
++            .find_map(|(id, op)| match op {
++                Op::InterAgentCommunication { communication, .. } if id == child_id => {
++                    Some(communication)
++                }
++                _ => None,
++            })
++            .expect("loaded child receives communication");
++        assert_eq!(
++            communication.portable_plaintext,
++            receiver_policy == MultiAgentMessageDelivery::Plaintext,
++        );
++
++        thread
++            .inject_response_items(vec![assistant_message(
++                "child persisted",
++                Some(MessagePhase::FinalAnswer),
++            )])
++            .await
++            .unwrap();
++        thread.session.mark_interrupted();
++        *thread.session.active_turn.lock().await = None;
++        assert_eq!(
++            harness.manager.try_evict_v2_thread(thread).await.unwrap(),
++            ThreadEvictionOutcome::Evicted,
++        );
++        let previous_mail = control.take_mailbox(child_id);
++        assert_eq!(previous_mail.len(), 1);
++        assert_eq!(
++            previous_mail[0].portable_plaintext,
++            communication.portable_plaintext
++        );
++        control.send(request()).await.unwrap();
++        assert!(harness.manager.get_thread(child_id).await.is_err());
++        let mail = control.take_mailbox(child_id);
++        assert_eq!(mail.len(), 1);
++        assert_eq!(
++            mail[0].portable_plaintext,
++            receiver_policy == MultiAgentMessageDelivery::Plaintext,
++        );
++        let mut encrypted = request();
++        encrypted.input = AgentInput::Message {
++            message: AgentMessage::Encrypted("gAAAA-receiver-policy-test".to_string()),
++            mode: MessageDeliveryMode::QueueOnly,
++        };
++        control.send(encrypted).await.unwrap();
++        let mail = control.take_mailbox(child_id);
++        assert_eq!(mail.len(), 1);
++        assert!(!mail[0].portable_plaintext);
++        assert_eq!(
++            mail[0].encrypted_content.as_deref(),
++            Some("gAAAA-receiver-policy-test"),
++        );
++        assert!(harness.manager.get_thread(child_id).await.is_err());
++        if receiver_policy == MultiAgentMessageDelivery::Encrypted {
++            assert!(
++                control
++                    .submit_inter_agent_communication(
++                        child_id,
++                        &control.runtime.upgrade().unwrap(),
++                        portable_probe(),
++                        AgentCommunicationContext::new(AgentCommunicationKind::Message, parent_id),
++                        Default::default(),
++                    )
++                    .await
++                    .is_err()
++            );
++            assert!(control.take_mailbox(child_id).is_empty());
++            assert!(harness.manager.get_thread(child_id).await.is_err());
++        }
++
++        let mut followup = request();
++        followup.input = AgentInput::Message {
++            message: AgentMessage::Plaintext("receiver follow-up probe".to_string()),
++            mode: MessageDeliveryMode::TriggerTurn,
++        };
++        control.send(followup).await.unwrap();
++        let reloaded = harness.manager.get_thread(child_id).await.unwrap();
++        assert_eq!(
++            reloaded
++                .session
++                .get_config()
++                .await
++                .requires_plaintext_collaboration(),
++            receiver_policy == MultiAgentMessageDelivery::Plaintext,
++        );
++        let communication = harness
++            .manager
++            .captured_ops()
++            .into_iter()
++            .rev()
++            .find_map(|(id, op)| match op {
++                Op::InterAgentCommunication { communication, .. } if id == child_id => {
++                    Some(communication)
++                }
++                _ => None,
++            })
++            .expect("reloaded child receives follow-up");
++        assert_eq!(
++            communication.portable_plaintext,
++            receiver_policy == MultiAgentMessageDelivery::Plaintext,
++        );
++
++        if receiver_policy == MultiAgentMessageDelivery::Plaintext {
++            reloaded.session.mark_interrupted();
++            *reloaded.session.active_turn.lock().await = None;
++            assert_eq!(
++                harness.manager.try_evict_v2_thread(reloaded).await.unwrap(),
++                ThreadEvictionOutcome::Evicted,
++            );
++            assert!(
++                control
++                    .plaintext_collaboration_target(child_id)
++                    .await
++                    .unwrap()
++            );
++            let mut stale = request();
++            stale
++                .resume_config
++                .model_providers
++                .get_mut("receiver")
++                .unwrap()
++                .capabilities = None;
++            stale.input = AgentInput::Message {
++                message: AgentMessage::PortablePlaintext("stale portable profile".to_string()),
++                mode: MessageDeliveryMode::TriggerTurn,
++            };
++            let before = harness.manager.captured_ops().len();
++            assert!(control.send(stale).await.is_err());
++            assert_eq!(harness.manager.captured_ops().len(), before);
++            assert!(
++                !control
++                    .plaintext_collaboration_target(child_id)
++                    .await
++                    .unwrap()
++            );
++            assert!(
++                control
++                    .submit_inter_agent_communication(
++                        child_id,
++                        &control.runtime.upgrade().unwrap(),
++                        portable_probe(),
++                        AgentCommunicationContext::new(AgentCommunicationKind::Message, parent_id),
++                        Default::default(),
++                    )
++                    .await
++                    .is_err()
++            );
++            assert_eq!(harness.manager.captured_ops().len(), before);
++        }
++    }
++}
++
+ #[tokio::test]
+ async fn cancelled_v2_send_finishes_reload_registration() {
+     let (home, mut config) = test_config().await;
+diff --git a/codex-rs/core/src/agent/registry.rs b/codex-rs/core/src/agent/registry.rs
+index 4a34cf7b..30272738 100644
+--- a/codex-rs/core/src/agent/registry.rs
++++ b/codex-rs/core/src/agent/registry.rs
+@@ -43,6 +43,7 @@ struct ActiveAgents {
+ pub(crate) struct EvictedEnvironments {
+     pub(crate) selections: Vec<TurnEnvironmentSelection>,
+     pub(crate) bindings: TurnEnvironmentSnapshot,
++    pub(crate) plaintext_collaboration: bool,
+ }
+ 
+ struct RegisteredAgent {
+diff --git a/codex-rs/core/src/agent/types.rs b/codex-rs/core/src/agent/types.rs
+index 2b3626fd..27f4e2ec 100644
+--- a/codex-rs/core/src/agent/types.rs
++++ b/codex-rs/core/src/agent/types.rs
+@@ -66,6 +66,8 @@ pub enum MessageDeliveryMode {
+ /// Keeps model-provided encrypted content distinct from text that needs a context wrapper.
+ pub enum AgentMessage {
+     Plaintext(String),
++    /// Plaintext from a capability-bound producer. The final receiver must still opt in.
++    PortablePlaintext(String),
+     Encrypted(String),
+ }
+ 
 diff --git a/codex-rs/core/src/config/mod.rs b/codex-rs/core/src/config/mod.rs
-index eb949b8a..479d96d5 100644
+index eb949b8a..bc498ee1 100644
 --- a/codex-rs/core/src/config/mod.rs
 +++ b/codex-rs/core/src/config/mod.rs
 @@ -74,6 +74,7 @@ use codex_features::FeatureOverrides;
@@ -92,18 +590,17 @@ index eb949b8a..479d96d5 100644
  use codex_features::MultiAgentV2ConfigToml;
  use codex_features::NetworkProxyConfigToml;
  use codex_features::SleepToolMode;
-@@ -1407,6 +1408,10 @@ pub struct MultiAgentV2Config {
+@@ -1407,6 +1408,9 @@ pub struct MultiAgentV2Config {
      pub message_board_in_memory: bool,
      pub message_board_remote: Option<codex_features::RemoteMessageBoardConfigToml>,
      pub non_code_mode_only: bool,
-+    /// How collaboration task messages reach the child's model. `Encrypted` is upstream's
-+    /// behavior; `Plaintext` hands the task over as an ordinary user message so a provider
-+    /// that does not render `agent_message` still sees the assignment.
++    /// Legacy preference for exposing plaintext preparation tools.
++    /// Effective recipient provider capabilities authorize the actual transport.
 +    pub message_delivery: MultiAgentMessageDelivery,
  }
  
  impl MultiAgentV2Config {
-@@ -1431,6 +1436,7 @@ impl MultiAgentV2Config {
+@@ -1431,6 +1435,7 @@ impl MultiAgentV2Config {
              message_board_in_memory: false,
              message_board_remote: None,
              non_code_mode_only: true,
@@ -111,7 +608,22 @@ index eb949b8a..479d96d5 100644
          }
      }
  }
-@@ -2936,6 +2942,9 @@ fn resolve_multi_agent_v2_config(config_toml: &ConfigToml) -> MultiAgentV2Config
+@@ -1655,6 +1660,14 @@ async fn config_toml_from_layers(layers: &ConfigLayerStack) -> std::io::Result<C
+ }
+ 
+ impl Config {
++    /// Plaintext is authorized only by the effective provider's explicit capability.
++    pub(crate) fn requires_plaintext_collaboration(&self) -> bool {
++        self.model_provider
++            .capabilities
++            .and_then(|capabilities| capabilities.collaboration_transport)
++            == Some(codex_model_provider_info::CollaborationTransport::Plaintext)
++    }
++
+     pub fn sqlite_config(&self) -> &codex_state::SqliteConfig {
+         &self.sqlite
+     }
+@@ -2936,6 +2949,9 @@ fn resolve_multi_agent_v2_config(config_toml: &ConfigToml) -> MultiAgentV2Config
      let non_code_mode_only = base
          .and_then(|config| config.non_code_mode_only)
          .unwrap_or(default.non_code_mode_only);
@@ -121,7 +633,7 @@ index eb949b8a..479d96d5 100644
  
      MultiAgentV2Config {
          max_concurrent_threads_per_session,
-@@ -2957,6 +2966,7 @@ fn resolve_multi_agent_v2_config(config_toml: &ConfigToml) -> MultiAgentV2Config
+@@ -2957,6 +2973,7 @@ fn resolve_multi_agent_v2_config(config_toml: &ConfigToml) -> MultiAgentV2Config
          message_board_in_memory,
          message_board_remote: base.and_then(|config| config.message_board_remote.clone()),
          non_code_mode_only,
@@ -129,8 +641,192 @@ index eb949b8a..479d96d5 100644
      }
  }
  
+diff --git a/codex-rs/core/src/session/mod.rs b/codex-rs/core/src/session/mod.rs
+index cc418ca5..6189aebd 100644
+--- a/codex-rs/core/src/session/mod.rs
++++ b/codex-rs/core/src/session/mod.rs
+@@ -4257,6 +4257,21 @@ impl Session {
+         communication: impl Into<crate::PendingAgentMessage>,
+     ) {
+         let communication = communication.into();
++        // Pending mail can outlive the receiving runtime and its provider configuration.
++        if communication.portable_plaintext
++            && communication.encrypted_content.is_none()
++            && turn_context.provider.capabilities().collaboration_transport
++                != codex_model_provider_info::CollaborationTransport::Plaintext
++        {
++            self.send_event(
++                turn_context,
++                EventMsg::Warning(WarningEvent {
++                    message: "A queued collaboration message was not delivered because the recipient no longer explicitly accepts plaintext.".to_string(),
++                }),
++            )
++            .await;
++            return;
++        }
+         // Agent-message dependencies are not captured by direct-tool timing.
+         if turn_context
+             .config
+diff --git a/codex-rs/core/src/session/tests.rs b/codex-rs/core/src/session/tests.rs
+index 68022ae9..8d291fce 100644
+--- a/codex-rs/core/src/session/tests.rs
++++ b/codex-rs/core/src/session/tests.rs
+@@ -2926,6 +2926,66 @@ async fn record_inter_agent_communication_sets_turn_id_in_rollout_and_resume() {
+     assert_eq!(resumed_session.reserve_user_input_order().await, 1);
+ }
+ 
++#[tokio::test]
++async fn queued_plaintext_is_not_recorded_after_receiver_revokes_capability() {
++    let (mut session, turn_context) = make_session_and_context().await;
++    let rollout_path = attach_thread_persistence(&mut session).await;
++    let sender = AgentPath::root().join("worker").expect("worker path");
++    let ciphertext = "gAAAA-collaboration-regression";
++    for communication in [
++        InterAgentCommunication::new_portable_plaintext(
++            sender.clone(),
++            AgentPath::root(),
++            Vec::new(),
++            "queued plaintext regression marker".to_owned(),
++            false,
++        ),
++        InterAgentCommunication::new_encrypted(
++            sender,
++            AgentPath::root(),
++            Vec::new(),
++            ciphertext.to_owned(),
++            false,
++        ),
++    ] {
++        session
++            .input_queue
++            .enqueue_mailbox_communication(communication.into(), Default::default())
++            .await;
++    }
++    let (mail, _) = session.input_queue.drain_mailbox_input_items().await;
++    assert_eq!(mail.len(), 2);
++    for item in mail {
++        let TurnInput::InterAgentCommunication(communication) = item else {
++            panic!("expected queued collaboration");
++        };
++        session
++            .record_inter_agent_communication(
++                &turn_context,
++                turn_context.model_info(),
++                communication,
++            )
++            .await;
++    }
++    let items = raw_history_items(&session.clone_history().await);
++    assert_eq!(items.len(), 1);
++    assert!(matches!(
++        &items[0],
++        ResponseItem::AgentMessage { content, .. } if matches!(
++            content.as_slice(),
++            [codex_protocol::models::AgentMessageInputContent::InputText { .. },
++             codex_protocol::models::AgentMessageInputContent::EncryptedContent { encrypted_content }]
++                if encrypted_content == ciphertext
++        )
++    ));
++    session.flush_rollout().await.expect("flush rollout");
++    let rollout = tokio::fs::read_to_string(rollout_path)
++        .await
++        .expect("read rollout");
++    assert!(!rollout.contains("queued plaintext regression marker"));
++    assert!(rollout.contains(ciphertext));
++}
++
+ #[tokio::test]
+ async fn record_inter_agent_communication_preserves_item_id_in_rollout_and_resume() {
+     let (mut session, turn_context, _rx) = make_session_and_context_with_auth_and_config_and_rx(
+diff --git a/codex-rs/core/src/thread_manager.rs b/codex-rs/core/src/thread_manager.rs
+index b56485d7..471fd10b 100644
+--- a/codex-rs/core/src/thread_manager.rs
++++ b/codex-rs/core/src/thread_manager.rs
+@@ -1927,6 +1927,18 @@ impl ThreadManagerState {
+         } else {
+             None
+         };
++        if let Op::InterAgentCommunication { communication, .. } = &op
++            && communication.portable_plaintext
++            && !thread
++                .session
++                .get_config()
++                .await
++                .requires_plaintext_collaboration()
++        {
++            return Err(CodexErr::InvalidRequest(
++                "Recipient no longer explicitly accepts plaintext collaboration".to_string(),
++            ));
++        }
+         if let Some(ops_log) = &self.ops_log
+             && let Ok(mut log) = ops_log.lock()
+             && let Some(captured_op) = capture_test_op(&op)
+diff --git a/codex-rs/core/src/thread_spawn.rs b/codex-rs/core/src/thread_spawn.rs
+index 4623a50c..549c7d98 100644
+--- a/codex-rs/core/src/thread_spawn.rs
++++ b/codex-rs/core/src/thread_spawn.rs
+@@ -52,7 +52,9 @@ impl ThreadSpawnRequest {
+         self,
+     ) -> Result<(ThreadCreateRequest, AgentMessage), ThreadSpawnError> {
+         let message_text = match &self.message {
+-            AgentMessage::Plaintext(text) | AgentMessage::Encrypted(text) => text,
++            AgentMessage::Plaintext(text)
++            | AgentMessage::PortablePlaintext(text)
++            | AgentMessage::Encrypted(text) => text,
+         };
+         if message_text.trim().is_empty() {
+             return Err(ThreadSpawnError::Preparation(
+@@ -99,9 +101,48 @@ pub(crate) async fn spawn(
+     step_context: &StepContext,
+     call_id: &str,
+     request: ThreadSpawnRequest,
++) -> Result<ThreadSpawnResult, ThreadSpawnError> {
++    spawn_with_transport(session, step_context, call_id, request, None).await
++}
++
++/// Re-resolve the bound request and verify its provider before accepting plaintext.
++pub(crate) async fn spawn_plaintext(
++    session: &Session,
++    step_context: &StepContext,
++    call_id: &str,
++    request: ThreadSpawnRequest,
++    provider: &codex_model_provider_info::ModelProviderInfo,
++    model: Option<&str>,
++) -> Result<ThreadSpawnResult, ThreadSpawnError> {
++    spawn_with_transport(
++        session,
++        step_context,
++        call_id,
++        request,
++        Some((provider, model)),
++    )
++    .await
++}
++
++async fn spawn_with_transport(
++    session: &Session,
++    step_context: &StepContext,
++    call_id: &str,
++    request: ThreadSpawnRequest,
++    bound_provider: Option<(&codex_model_provider_info::ModelProviderInfo, Option<&str>)>,
+ ) -> Result<ThreadSpawnResult, ThreadSpawnError> {
+     let (request, message) = request.into_parts()?;
+     let (settings, task_name) = prepare(session, step_context, call_id, request).await?;
++    if let Some((provider, model)) = bound_provider
++        && (!settings.config.requires_plaintext_collaboration()
++            || &settings.config.model_provider != provider
++            || settings.config.model.as_deref() != model)
++    {
++        return Err(ThreadSpawnError::Preparation(
++            "Prepared collaboration provider changed; prepare the spawn again or use spawn_agent."
++                .to_string(),
++        ));
++    }
+     let request = SpawnRequest {
+         caller: session.thread_id,
+         config: settings.config,
 diff --git a/codex-rs/core/src/tools/handlers/multi_agents_spec.rs b/codex-rs/core/src/tools/handlers/multi_agents_spec.rs
-index edc9467b..95a0c3b4 100644
+index edc9467b..634100c2 100644
 --- a/codex-rs/core/src/tools/handlers/multi_agents_spec.rs
 +++ b/codex-rs/core/src/tools/handlers/multi_agents_spec.rs
 @@ -1,5 +1,6 @@
@@ -140,45 +836,32 @@ index edc9467b..95a0c3b4 100644
  use codex_protocol::openai_models::ModelPreset;
  use codex_protocol::protocol::MultiAgentVersion;
  use codex_tools::JsonSchema;
-@@ -23,6 +24,27 @@ const SPAWN_AGENT_MODEL_OVERRIDE_DESCRIPTION: &str =
+@@ -23,6 +24,15 @@ const SPAWN_AGENT_MODEL_OVERRIDE_DESCRIPTION: &str =
      "Model override for the new agent. Omit unless an explicit override is needed.";
  const MAX_REASONING_EFFORT_CHARS_IN_SPAWN_AGENT_DESCRIPTION: usize = 64;
  
-+/// Applies upstream's `encrypted` annotation to a collaboration `message` field unless the
-+/// deployment opted into plaintext delivery.
-+///
-+/// The annotation tells the backend to treat the argument as ciphertext. A third-party
-+/// Responses provider cannot produce or consume that form, so it either returns an opaque
-+/// payload or the child receives `encrypted_content` it cannot read
-+/// (openai/codex#34833, #36376, #46939). With `message_delivery = "plaintext"` the annotation
-+/// is dropped and the provider returns the plain text it already has.
-+///
-+/// The decision lives in config rather than an environment variable so two threads, or two
-+/// providers, in one process can differ.
++/// Native collaboration tools always retain their encrypted producer contract.
++/// Explicit plaintext recipients use separately prepared, bound tool profiles.
 +fn collaboration_message_schema(
 +    schema: JsonSchema,
-+    message_delivery: MultiAgentMessageDelivery,
++    _message_delivery: MultiAgentMessageDelivery,
 +) -> JsonSchema {
-+    match message_delivery {
-+        MultiAgentMessageDelivery::Encrypted => schema.with_encrypted(),
-+        MultiAgentMessageDelivery::Plaintext => schema,
-+    }
++    schema.with_encrypted()
 +}
 +
  #[derive(Debug, Clone)]
  pub struct SpawnAgentToolOptions {
      pub available_models: Vec<ModelPreset>,
-@@ -33,6 +55,9 @@ pub struct SpawnAgentToolOptions {
+@@ -33,6 +43,8 @@ pub struct SpawnAgentToolOptions {
      pub multi_agent_version: MultiAgentVersion,
      pub model_catalog_in_context: bool,
      pub usage_hint_text: Option<String>,
-+    /// Shape of the collaboration `message` parameter schema, mirroring the thread's
-+    /// `multi_agent_v2.message_delivery`.
++    /// Legacy configuration retained for callers. Native message schemas stay encrypted.
 +    pub message_delivery: MultiAgentMessageDelivery,
  }
  
  impl Default for SpawnAgentToolOptions {
-@@ -46,6 +71,7 @@ impl Default for SpawnAgentToolOptions {
+@@ -46,6 +58,7 @@ impl Default for SpawnAgentToolOptions {
              multi_agent_version: MultiAgentVersion::Disabled,
              model_catalog_in_context: false,
              usage_hint_text: None,
@@ -186,19 +869,17 @@ index edc9467b..95a0c3b4 100644
          }
      }
  }
-@@ -122,7 +148,10 @@ pub fn create_spawn_agent_tool_v2(
+@@ -122,7 +135,8 @@ pub fn create_spawn_agent_tool_v2(
          (options.expose_spawn_agent_model_overrides && !options.hide_agent_type_model_reasoning)
              .then_some(SPAWN_AGENT_INHERITED_MODEL_GUIDANCE)
      };
 -    let mut properties = spawn_agent_common_properties_v2(&options.agent_type_description);
-+    let mut properties = spawn_agent_common_properties_v2(
-+        &options.agent_type_description,
-+        options.message_delivery,
-+    );
++    let mut properties =
++        spawn_agent_common_properties_v2(&options.agent_type_description, options.message_delivery);
      if !options.expose_agent_type {
          properties.remove("agent_type");
      }
-@@ -201,7 +230,7 @@ pub fn create_send_input_tool_v1() -> ToolSpec {
+@@ -201,7 +215,7 @@ pub fn create_send_input_tool_v1() -> ToolSpec {
      })
  }
  
@@ -207,7 +888,7 @@ index edc9467b..95a0c3b4 100644
      let properties = BTreeMap::from([
          (
              "target".to_string(),
-@@ -211,10 +240,12 @@ pub fn create_send_message_tool() -> ToolSpec {
+@@ -211,10 +225,12 @@ pub fn create_send_message_tool() -> ToolSpec {
          ),
          (
              "message".to_string(),
@@ -224,7 +905,7 @@ index edc9467b..95a0c3b4 100644
          ),
      ]);
  
-@@ -233,7 +264,7 @@ pub fn create_send_message_tool() -> ToolSpec {
+@@ -233,7 +249,7 @@ pub fn create_send_message_tool() -> ToolSpec {
      })
  }
  
@@ -233,7 +914,7 @@ index edc9467b..95a0c3b4 100644
      let properties = BTreeMap::from([
          (
              "target".to_string(),
-@@ -244,10 +275,12 @@ pub fn create_followup_task_tool() -> ToolSpec {
+@@ -244,10 +260,12 @@ pub fn create_followup_task_tool() -> ToolSpec {
          ),
          (
              "message".to_string(),
@@ -250,7 +931,7 @@ index edc9467b..95a0c3b4 100644
          ),
      ]);
  
-@@ -646,14 +679,19 @@ fn spawn_agent_common_properties_v1(agent_type_description: &str) -> BTreeMap<St
+@@ -646,14 +664,19 @@ fn spawn_agent_common_properties_v1(agent_type_description: &str) -> BTreeMap<St
      ])
  }
  
@@ -276,7 +957,7 @@ index edc9467b..95a0c3b4 100644
          (
              "agent_type".to_string(),
 diff --git a/codex-rs/core/src/tools/handlers/multi_agents_spec_tests.rs b/codex-rs/core/src/tools/handlers/multi_agents_spec_tests.rs
-index d74729ef..39dee3d9 100644
+index d74729ef..08fc57a1 100644
 --- a/codex-rs/core/src/tools/handlers/multi_agents_spec_tests.rs
 +++ b/codex-rs/core/src/tools/handlers/multi_agents_spec_tests.rs
 @@ -245,7 +245,7 @@ fn send_message_tool_requires_message_and_has_no_output_schema() {
@@ -297,17 +978,13 @@ index d74729ef..39dee3d9 100644
      else {
          panic!("followup_task should be a function tool");
      };
-@@ -415,3 +415,56 @@ fn list_agents_tool_status_schema_includes_interrupted() {
+@@ -415,3 +415,49 @@ fn list_agents_tool_status_schema_includes_interrupted() {
          ])
      );
  }
 +
-+/// A third-party Responses provider cannot produce the encrypted argument form, so the
-+/// plaintext policy must drop the annotation on every collaboration message parameter.
-+/// Otherwise the provider either returns opaque text or the child receives an unreadable
-+/// `encrypted_content` (openai/codex#34833, #36376, #46939).
 +#[test]
-+fn plaintext_delivery_drops_the_encrypted_annotation() {
++fn legacy_plaintext_setting_preserves_native_encrypted_annotation() {
 +    let encrypted_annotation = |tool: ToolSpec| -> Option<bool> {
 +        let ToolSpec::Function(ResponsesApiTool { parameters, .. }) = tool else {
 +            panic!("collaboration tools should be function tools");
@@ -333,10 +1010,7 @@ index d74729ef..39dee3d9 100644
 +            },
 +            /*description_override*/ None,
 +        );
-+        let expected = match delivery {
-+            MultiAgentMessageDelivery::Encrypted => Some(true),
-+            MultiAgentMessageDelivery::Plaintext => None,
-+        };
++        let expected = Some(true);
 +        assert_eq!(
 +            encrypted_annotation(spawn),
 +            expected,
@@ -421,8 +1095,34 @@ index d5a8dcc9..7f48dd4f 100644
          panic!("legacy items field should be rejected in v2");
      };
      let FunctionCallError::RespondToModel(message) = err else {
+diff --git a/codex-rs/core/src/tools/handlers/multi_agents_v2.rs b/codex-rs/core/src/tools/handlers/multi_agents_v2.rs
+index 8333a10d..fd33f939 100644
+--- a/codex-rs/core/src/tools/handlers/multi_agents_v2.rs
++++ b/codex-rs/core/src/tools/handlers/multi_agents_v2.rs
+@@ -37,6 +37,7 @@ mod followup_task;
+ mod interrupt_agent;
+ mod list_agents;
+ mod message_tool;
++pub(crate) mod plaintext;
+ mod send_message;
+ mod spawn;
+ pub(crate) mod wait;
+@@ -65,3 +66,13 @@ fn agent_message_from_tool(
+         AgentMessage::Encrypted(message)
+     }
+ }
++
++fn bound_agent_message_from_tool(
++    message: String,
++    source: &crate::tools::context::ToolCallSource,
++) -> AgentMessage {
++    match agent_message_from_tool(message, source) {
++        AgentMessage::Plaintext(message) => AgentMessage::PortablePlaintext(message),
++        message => message,
++    }
++}
 diff --git a/codex-rs/core/src/tools/handlers/multi_agents_v2/followup_task.rs b/codex-rs/core/src/tools/handlers/multi_agents_v2/followup_task.rs
-index fa129704..4c1b1bf7 100644
+index fa129704..c4c7a17e 100644
 --- a/codex-rs/core/src/tools/handlers/multi_agents_v2/followup_task.rs
 +++ b/codex-rs/core/src/tools/handlers/multi_agents_v2/followup_task.rs
 @@ -6,7 +6,15 @@ use crate::agent::types::MessageDeliveryMode;
@@ -451,8 +1151,603 @@ index fa129704..4c1b1bf7 100644
      }
  
      fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>
+@@ -44,6 +52,7 @@ impl Handler {
+             args.target,
+             args.message,
+             analytics,
++            false,
+         )
+         .await
+         .map(boxed_tool_output)
+diff --git a/codex-rs/core/src/tools/handlers/multi_agents_v2/message_tool.rs b/codex-rs/core/src/tools/handlers/multi_agents_v2/message_tool.rs
+index 83929601..3a2a3b4b 100644
+--- a/codex-rs/core/src/tools/handlers/multi_agents_v2/message_tool.rs
++++ b/codex-rs/core/src/tools/handlers/multi_agents_v2/message_tool.rs
+@@ -45,6 +45,7 @@ pub(super) async fn handle_message_string_tool(
+     target: String,
+     message: String,
+     analytics: &mut ToolCallAnalytics,
++    require_plaintext: bool,
+ ) -> Result<FunctionToolOutput, FunctionCallError> {
+     let message = message_content(message)?;
+     let ToolInvocation {
+@@ -66,7 +67,11 @@ pub(super) async fn handle_message_string_tool(
+             target: AgentTarget::Id(receiver_thread_id),
+             resume_config,
+             input: AgentInput::Message {
+-                message: agent_message_from_tool(message, &source),
++                message: if require_plaintext {
++                    bound_agent_message_from_tool(message, &source)
++                } else {
++                    agent_message_from_tool(message, &source)
++                },
+                 mode,
+             },
+             start_options: TurnStartOptions {
+diff --git a/codex-rs/core/src/tools/handlers/multi_agents_v2/plaintext.rs b/codex-rs/core/src/tools/handlers/multi_agents_v2/plaintext.rs
+new file mode 100644
+index 00000000..0b4e4ea9
+--- /dev/null
++++ b/codex-rs/core/src/tools/handlers/multi_agents_v2/plaintext.rs
+@@ -0,0 +1,556 @@
++//! Two-stage plaintext producers bound to an explicitly capable effective recipient.
++
++use super::analytics::ToolCallAnalytics;
++use super::message_tool::handle_message_string_tool;
++use super::spawn::SpawnAgentArgs;
++use super::*;
++use crate::agent::types::MessageDeliveryMode;
++use crate::thread_spawn::ThreadCreateRequest;
++use crate::tools::context::FunctionToolOutput;
++use crate::tools::handlers::multi_agents_spec::SpawnAgentToolOptions;
++use crate::tools::handlers::multi_agents_spec::create_spawn_agent_tool_v2;
++use codex_model_provider_info::ModelProviderInfo;
++use codex_protocol::ThreadId;
++use codex_tools::JsonSchema;
++use codex_tools::ResponsesApiTool;
++use codex_tools::ToolSpec;
++use serde_json::json;
++use std::collections::BTreeMap;
++use std::sync::Mutex;
++
++#[derive(Clone)]
++pub(super) struct SpawnProfile {
++    pub(super) args: SpawnAgentArgs,
++    pub(super) provider: ModelProviderInfo,
++    pub(super) model: Option<String>,
++}
++
++#[derive(Clone)]
++enum Profile {
++    Spawn(Box<SpawnProfile>),
++    Target { id: ThreadId, canonical: String },
++}
++
++#[derive(Default)]
++pub(crate) struct ProfileStore(Mutex<BTreeMap<String, Profile>>);
++
++impl ProfileStore {
++    fn insert(&self, profile: Profile) -> String {
++        let mut profiles = self
++            .0
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++        if profiles.len() >= 64 {
++            profiles.pop_first();
++        }
++        let id = uuid::Uuid::new_v4().to_string();
++        profiles.insert(id.clone(), profile);
++        id
++    }
++
++    fn snapshot(&self) -> BTreeMap<String, Profile> {
++        self.0
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner)
++            .clone()
++    }
++}
++
++fn error(message: &str) -> FunctionCallError {
++    FunctionCallError::RespondToModel(message.to_string())
++}
++
++fn function_spec(name: &str, description: &str, parameters: JsonSchema) -> ToolSpec {
++    ToolSpec::Function(ResponsesApiTool {
++        name: name.to_string(),
++        description: description.to_string(),
++        strict: false,
++        defer_loading: None,
++        parameters,
++        output_schema: None,
++    })
++}
++
++pub(crate) struct PrepareSpawnHandler(pub(crate) SpawnAgentToolOptions);
++
++impl ToolExecutor<ToolInvocation> for PrepareSpawnHandler {
++    fn tool_name(&self) -> ToolName {
++        ToolName::plain("prepare_agent_spawn")
++    }
++
++    fn spec(&self) -> ToolSpec {
++        let ToolSpec::Function(mut tool) = create_spawn_agent_tool_v2(self.0.clone(), None) else {
++            unreachable!()
++        };
++        tool.name = "prepare_agent_spawn".to_string();
++        tool.description = "Resolve the exact role, model, fork and effective recipient provider before generating a plaintext task. Returns an opaque profile only when that provider explicitly accepts plaintext collaboration. Use the returned profile with spawn_agent_plaintext on the next step. If preparation fails, use spawn_agent.".to_string();
++        tool.parameters
++            .properties
++            .as_mut()
++            .expect("spawn properties")
++            .remove("message");
++        tool.parameters.required = Some(vec!["task_name".to_string()].into_boxed_slice());
++        tool.output_schema = None;
++        ToolSpec::Function(tool)
++    }
++
++    fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>
++    where
++        ToolInvocation: 'a,
++    {
++        Box::pin(async move {
++            let arguments = function_arguments(invocation.payload.clone())?;
++            let mut value: JsonValue = parse_arguments(&arguments)?;
++            let object = value
++                .as_object_mut()
++                .ok_or_else(|| error("Expected spawn configuration"))?;
++            if object.contains_key("message") {
++                return Err(error("Preparation accepts spawn configuration only"));
++            }
++            object.insert("message".to_string(), json!("prepared task"));
++            let args: SpawnAgentArgs = parse_arguments(&value.to_string())?;
++            let (settings, _) = crate::thread_spawn::prepare(
++                &invocation.session,
++                &invocation.step_context,
++                &invocation.call_id,
++                ThreadCreateRequest {
++                    task_name: args.task_name.clone(),
++                    fork_mode: args.fork_mode()?,
++                    agent_type: args.agent_type.clone(),
++                    model: args.model.clone(),
++                    reasoning_effort: args.reasoning_effort.clone(),
++                },
++            )
++            .await
++            .map_err(|err| error(&err.to_string()))?;
++            if !settings.config.requires_plaintext_collaboration() {
++                return Err(error(
++                    "Resolved provider does not explicitly accept plaintext collaboration; use spawn_agent",
++                ));
++            }
++            let profile = invocation
++                .session
++                .services
++                .thread_extension_data
++                .get_or_init(ProfileStore::default)
++                .insert(Profile::Spawn(Box::new(SpawnProfile {
++                    args,
++                    provider: settings.config.model_provider,
++                    model: settings.config.model,
++                })));
++            Ok(boxed_tool_output(FunctionToolOutput::from_text(
++                json!({"profile": profile, "tool": "spawn_agent_plaintext"}).to_string(),
++                Some(true),
++            )))
++        })
++    }
++}
++
++impl CoreToolRuntime for PrepareSpawnHandler {}
++
++pub(crate) struct PrepareTargetHandler;
++
++impl ToolExecutor<ToolInvocation> for PrepareTargetHandler {
++    fn tool_name(&self) -> ToolName {
++        ToolName::plain("prepare_agent_target")
++    }
++
++    fn spec(&self) -> ToolSpec {
++        function_spec(
++            "prepare_agent_target",
++            "Resolve an existing recipient and verify its effective provider explicitly accepts plaintext collaboration. Use the returned profile with send_message_plaintext or followup_task_plaintext on the next step. Unavailable or unknown recipients require the encrypted tools.",
++            JsonSchema::object(
++                BTreeMap::from([("target".to_string(), JsonSchema::string(None))]),
++                Some(vec!["target".to_string()]),
++                Some(false.into()),
++            ),
++        )
++    }
++
++    fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>
++    where
++        ToolInvocation: 'a,
++    {
++        Box::pin(async move {
++            #[derive(Deserialize)]
++            #[serde(deny_unknown_fields)]
++            struct Args {
++                target: String,
++            }
++            let args: Args = parse_arguments(&function_arguments(invocation.payload.clone())?)?;
++            let session = &invocation.session;
++            let turn = &invocation.turn;
++            let id = resolve_agent_target(session, turn, &args.target).await?;
++            let control = session
++                .services
++                .local_agent_runtime
++                .control(session.session_id());
++            let known_plaintext = control
++                .plaintext_collaboration_target(id)
++                .await
++                .map_err(|err| error(&err.to_string()))?;
++            let _pin = if known_plaintext {
++                None
++            } else {
++                let config = crate::agent::child_config::build_agent_resume_config(turn)
++                    .map_err(|err| error(&err))?;
++                control
++                    .ensure_v2_agent_loaded(config, id, None)
++                    .await
++                    .map_err(|err| error(&err.to_string()))?
++            };
++            if !control
++                .plaintext_collaboration_target(id)
++                .await
++                .map_err(|err| error(&err.to_string()))?
++            {
++                return Err(error(
++                    "Target does not explicitly accept plaintext collaboration; use send_message or followup_task",
++                ));
++            }
++            let canonical = control
++                .collaboration_target_path(id)
++                .ok_or_else(|| error("Target has no live canonical path; use encrypted tools"))?
++                .to_string();
++            let profile = session
++                .services
++                .thread_extension_data
++                .get_or_init(ProfileStore::default)
++                .insert(Profile::Target {
++                    id,
++                    canonical: canonical.clone(),
++                });
++            Ok(boxed_tool_output(FunctionToolOutput::from_text(
++                json!({"profile": profile, "target": canonical}).to_string(),
++                Some(true),
++            )))
++        })
++    }
++}
++
++impl CoreToolRuntime for PrepareTargetHandler {}
++
++#[derive(Clone, Copy)]
++pub(crate) enum PlaintextOperation {
++    Spawn,
++    Send,
++    Followup,
++}
++
++pub(crate) struct PlaintextHandler {
++    operation: PlaintextOperation,
++    profiles: BTreeMap<String, Profile>,
++}
++
++impl PlaintextHandler {
++    pub(crate) fn new(operation: PlaintextOperation, store: &ProfileStore) -> Option<Self> {
++        let profiles = store
++            .snapshot()
++            .into_iter()
++            .filter(|(_, profile)| {
++                matches!(
++                    (operation, profile),
++                    (PlaintextOperation::Spawn, Profile::Spawn(_))
++                        | (
++                            PlaintextOperation::Send | PlaintextOperation::Followup,
++                            Profile::Target { .. }
++                        )
++                )
++            })
++            .collect::<BTreeMap<_, _>>();
++        (!profiles.is_empty()).then_some(Self {
++            operation,
++            profiles,
++        })
++    }
++}
++
++impl ToolExecutor<ToolInvocation> for PlaintextHandler {
++    fn tool_name(&self) -> ToolName {
++        ToolName::plain(match self.operation {
++            PlaintextOperation::Spawn => "spawn_agent_plaintext",
++            PlaintextOperation::Send => "send_message_plaintext",
++            PlaintextOperation::Followup => "followup_task_plaintext",
++        })
++    }
++
++    fn spec(&self) -> ToolSpec {
++        function_spec(
++            &self.tool_name().name,
++            "Send plaintext using an opaque profile from the preparation tools. The profile binds the recipient configuration and must be prepared again if its effective capability changes.",
++            JsonSchema::object(
++                BTreeMap::from([
++                    (
++                        "profile".to_string(),
++                        JsonSchema::string_enum(
++                            self.profiles.keys().map(|id| json!(id)).collect(),
++                            None,
++                        ),
++                    ),
++                    ("message".to_string(), JsonSchema::string(None)),
++                ]),
++                Some(vec!["profile".to_string(), "message".to_string()]),
++                Some(false.into()),
++            ),
++        )
++    }
++
++    fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>
++    where
++        ToolInvocation: 'a,
++    {
++        Box::pin(async move {
++            #[derive(Deserialize)]
++            #[serde(deny_unknown_fields)]
++            struct Args {
++                profile: String,
++                message: String,
++            }
++            let args: Args = parse_arguments(&function_arguments(invocation.payload.clone())?)?;
++            let profile = self
++                .profiles
++                .get(&args.profile)
++                .ok_or_else(|| error("Unknown collaboration profile; prepare the recipient again"))?
++                .clone();
++            match profile {
++                Profile::Spawn(mut profile) => {
++                    profile.args.message = args.message;
++                    super::spawn::handle_spawn_agent(invocation, Some(*profile))
++                        .await
++                        .map(|(output, _, _, _)| boxed_tool_output(output))
++                }
++                Profile::Target { id, canonical } => {
++                    let resolved =
++                        resolve_agent_target(&invocation.session, &invocation.turn, &canonical)
++                            .await?;
++                    let control = invocation
++                        .session
++                        .services
++                        .local_agent_runtime
++                        .control(invocation.session.session_id());
++                    if resolved != id
++                        || !control
++                            .plaintext_collaboration_target(id)
++                            .await
++                            .map_err(|err| error(&err.to_string()))?
++                    {
++                        return Err(error(
++                            "Prepared target is unavailable or its capability changed; prepare again or use encrypted tools",
++                        ));
++                    }
++                    let (mode, tool) = match self.operation {
++                        PlaintextOperation::Followup => (
++                            MessageDeliveryMode::TriggerTurn,
++                            CollabAgentTool::FollowupTask,
++                        ),
++                        _ => (MessageDeliveryMode::QueueOnly, CollabAgentTool::SendMessage),
++                    };
++                    let mut analytics = ToolCallAnalytics::new(&invocation, tool);
++                    let result = handle_message_string_tool(
++                        invocation,
++                        mode,
++                        canonical,
++                        args.message,
++                        &mut analytics,
++                        true,
++                    )
++                    .await
++                    .map(boxed_tool_output);
++                    analytics.finish(&result);
++                    result
++                }
++            }
++        })
++    }
++}
++
++impl CoreToolRuntime for PlaintextHandler {}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::session::step_context::StepContext;
++    use crate::session::tests::make_session_and_context;
++    use crate::tools::context::ToolCallSource;
++    use codex_model_provider_info::CollaborationTransport;
++    use codex_model_provider_info::ModelProviderCapabilities;
++    use std::sync::Arc;
++    use tokio_util::sync::CancellationToken;
++
++    async fn invocation(
++        transport: Option<CollaborationTransport>,
++        args: JsonValue,
++    ) -> ToolInvocation {
++        let (session, mut turn) = make_session_and_context().await;
++        let mut config = (*turn.config).clone();
++        config.model_provider.capabilities = Some(ModelProviderCapabilities {
++            collaboration_transport: transport,
++            ..Default::default()
++        });
++        turn.provider =
++            codex_model_provider::create_model_provider(config.model_provider.clone(), None);
++        turn.config = Arc::new(config);
++        let turn = Arc::new(turn);
++        ToolInvocation {
++            session: Arc::new(session),
++            step_context: StepContext::for_test(turn.clone()),
++            turn,
++            call_id: "prepare-test".to_string(),
++            tool_name: ToolName::plain("prepare_agent_spawn"),
++            payload: ToolPayload::Function {
++                arguments: args.to_string(),
++            },
++            source: ToolCallSource::DirectPlaintextMessage,
++            cancellation_token: CancellationToken::new(),
++            tracker: Arc::new(tokio::sync::Mutex::new(
++                crate::turn_diff_tracker::TurnDiffTracker::default(),
++            )),
++            environments: Default::default(),
++        }
++    }
++
++    #[tokio::test]
++    async fn plaintext_preparation_requires_effective_explicit_capability() {
++        for transport in [
++            None,
++            Some(CollaborationTransport::Encrypted),
++            Some(CollaborationTransport::Plaintext),
++        ] {
++            let call = invocation(
++                transport,
++                json!({"task_name": "worker", "fork_turns": "none"}),
++            )
++            .await;
++            let session = call.session.clone();
++            let result = PrepareSpawnHandler(SpawnAgentToolOptions::default())
++                .handle(call)
++                .await;
++            if transport == Some(CollaborationTransport::Plaintext) {
++                result.expect("explicit plaintext provider should prepare");
++                let store = session
++                    .services
++                    .thread_extension_data
++                    .get::<ProfileStore>()
++                    .expect("prepared profiles");
++                let handler = PlaintextHandler::new(PlaintextOperation::Spawn, &store)
++                    .expect("next-step handler");
++                let ToolSpec::Function(tool) = handler.spec() else {
++                    panic!("function spec")
++                };
++                let schema = serde_json::to_value(tool.parameters).expect("schema");
++                assert_eq!(
++                    schema["properties"]["message"]["encrypted"],
++                    JsonValue::Null
++                );
++                assert_eq!(
++                    schema["properties"]["profile"]["enum"]
++                        .as_array()
++                        .unwrap()
++                        .len(),
++                    1
++                );
++                assert_eq!(schema["properties"].as_object().unwrap().len(), 2);
++                assert_eq!(schema["additionalProperties"], false);
++                assert!(PlaintextHandler::new(PlaintextOperation::Send, &store).is_none());
++            } else {
++                assert!(
++                    result.is_err(),
++                    "unknown and encrypted recipients cannot authorize plaintext"
++                );
++                assert!(
++                    session
++                        .services
++                        .thread_extension_data
++                        .get::<ProfileStore>()
++                        .is_none()
++                );
++            }
++        }
++    }
++
++    #[tokio::test]
++    async fn prepared_spawn_rechecks_current_provider_and_rejects_overrides() {
++        let call = invocation(
++            Some(CollaborationTransport::Plaintext),
++            json!({"task_name": "worker", "fork_turns": "none"}),
++        )
++        .await;
++        let session = call.session.clone();
++        PrepareSpawnHandler(SpawnAgentToolOptions::default())
++            .handle(call)
++            .await
++            .expect("prepare");
++        let store = session
++            .services
++            .thread_extension_data
++            .get::<ProfileStore>()
++            .unwrap();
++        let handler = PlaintextHandler::new(PlaintextOperation::Spawn, &store).unwrap();
++        let profile = handler.profiles.keys().next().unwrap().clone();
++        for args in [
++            json!({"profile": profile, "message": "work", "model": "another-model"}),
++            json!({"profile": profile, "message": "work", "agent_type": "another-role"}),
++            json!({"profile": "invented", "message": "work"}),
++            json!({"profile": profile, "message": "work"}),
++        ] {
++            let call = invocation(None, args).await;
++            assert!(
++                handler.handle(call).await.is_err(),
++                "changed capability and unbound overrides must fail"
++            );
++        }
++    }
++
++    #[test]
++    fn plaintext_profiles_are_fixed_and_catalog_cannot_replace_bindings() {
++        let store = ProfileStore::default();
++        assert!(PlaintextHandler::new(PlaintextOperation::Send, &store).is_none());
++        let id = store.insert(Profile::Target {
++            id: ThreadId::default(),
++            canonical: "/root/plaintext".to_string(),
++        });
++        for operation in [PlaintextOperation::Send, PlaintextOperation::Followup] {
++            let handler = PlaintextHandler::new(operation, &store).unwrap();
++            let expected = handler.spec();
++            let wrapped = crate::tools::multi_agent_tool::multi_agent_v2_handler(
++                handler,
++                Some("agents"),
++                None,
++                Some(
++                    r#"{"type":"object","properties":{"target":{"type":"string"},"message":{"type":"string","encrypted":true}}}"#,
++                ),
++            );
++            let ToolSpec::Namespace(namespace) = wrapped.spec() else {
++                panic!("namespace")
++            };
++            assert_eq!(namespace.name, "agents");
++            let codex_tools::ResponsesApiNamespaceTool::Function(tool) = &namespace.tools[0] else {
++                panic!("function")
++            };
++            let ToolSpec::Function(expected) = expected else {
++                panic!("function")
++            };
++            assert_eq!(tool.parameters, expected.parameters);
++            let schema = serde_json::to_value(&tool.parameters).unwrap();
++            assert_eq!(schema["properties"]["profile"]["enum"], json!([id]));
++            assert!(schema["properties"].get("target").is_none());
++            assert!(schema["properties"]["message"].get("encrypted").is_none());
++        }
++    }
++
++    #[tokio::test]
++    async fn stale_target_profile_fails_before_plaintext_delivery() {
++        let store = ProfileStore::default();
++        let profile = store.insert(Profile::Target {
++            id: ThreadId::default(),
++            canonical: "/root/unloaded".to_string(),
++        });
++        let handler = PlaintextHandler::new(PlaintextOperation::Send, &store).unwrap();
++        let call = invocation(
++            Some(CollaborationTransport::Plaintext),
++            json!({"profile": profile, "message": "work"}),
++        )
++        .await;
++        assert!(handler.handle(call).await.is_err());
++    }
++}
 diff --git a/codex-rs/core/src/tools/handlers/multi_agents_v2/send_message.rs b/codex-rs/core/src/tools/handlers/multi_agents_v2/send_message.rs
-index 7713f011..39938cd5 100644
+index 7713f011..b44424f6 100644
 --- a/codex-rs/core/src/tools/handlers/multi_agents_v2/send_message.rs
 +++ b/codex-rs/core/src/tools/handlers/multi_agents_v2/send_message.rs
 @@ -6,7 +6,15 @@ use crate::agent::types::MessageDeliveryMode;
@@ -481,6 +1776,152 @@ index 7713f011..39938cd5 100644
      }
  
      fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>
+@@ -44,6 +52,7 @@ impl Handler {
+             args.target,
+             args.message,
+             analytics,
++            false,
+         )
+         .await
+         .map(boxed_tool_output)
+diff --git a/codex-rs/core/src/tools/handlers/multi_agents_v2/spawn.rs b/codex-rs/core/src/tools/handlers/multi_agents_v2/spawn.rs
+index c23caa01..5c20262d 100644
+--- a/codex-rs/core/src/tools/handlers/multi_agents_v2/spawn.rs
++++ b/codex-rs/core/src/tools/handlers/multi_agents_v2/spawn.rs
+@@ -51,7 +51,7 @@ impl ToolExecutor<ToolInvocation> for Handler {
+             let turn_id = invocation.step_context.turn.sub_id.clone();
+             let call_id = invocation.call_id.clone();
+             let started_at_ms = now_unix_timestamp_ms();
+-            let result = handle_spawn_agent(invocation).await;
++            let result = handle_spawn_agent(invocation, None).await;
+             let completed_at_ms = now_unix_timestamp_ms();
+             let (status, receiver_thread_ids, agents_states) = match &result {
+                 Ok((_, thread_id, agent_status, _)) => (
+@@ -91,8 +91,9 @@ impl ToolExecutor<ToolInvocation> for Handler {
+     }
+ }
+ 
+-async fn handle_spawn_agent(
++pub(super) async fn handle_spawn_agent(
+     invocation: ToolInvocation,
++    bound: Option<super::plaintext::SpawnProfile>,
+ ) -> Result<
+     (
+         SpawnAgentResult,
+@@ -112,7 +113,10 @@ async fn handle_spawn_agent(
+     } = invocation;
+     let turn = &step_context.turn;
+     let arguments = function_arguments(payload)?;
+-    let args: SpawnAgentArgs = parse_arguments(&arguments)?;
++    let (args, provider) = match bound {
++        Some(profile) => (profile.args, Some((profile.provider, profile.model))),
++        None => (parse_arguments::<SpawnAgentArgs>(&arguments)?, None),
++    };
+     let fork_mode = args.fork_mode()?;
+     let message = message_content(args.message)?;
+     let role_name = args
+@@ -121,20 +125,33 @@ async fn handle_spawn_agent(
+         .map(str::trim)
+         .filter(|role| !role.is_empty());
+ 
+-    let spawned = crate::thread_spawn::spawn(
+-        &session,
+-        &step_context,
+-        &call_id,
+-        ThreadSpawnRequest {
+-            task_name: args.task_name,
+-            message: agent_message_from_tool(message, &source),
+-            fork_mode: fork_mode.clone(),
+-            agent_type: args.agent_type.clone(),
+-            model: args.model,
+-            reasoning_effort: args.reasoning_effort,
+-        },
+-    )
+-    .await
++    let message = if provider.is_some() {
++        bound_agent_message_from_tool(message, &source)
++    } else {
++        agent_message_from_tool(message, &source)
++    };
++    let request = ThreadSpawnRequest {
++        task_name: args.task_name,
++        message,
++        fork_mode: fork_mode.clone(),
++        agent_type: args.agent_type.clone(),
++        model: args.model,
++        reasoning_effort: args.reasoning_effort,
++    };
++    let spawned = match provider {
++        Some((provider, model)) => {
++            crate::thread_spawn::spawn_plaintext(
++                &session,
++                &step_context,
++                &call_id,
++                request,
++                &provider,
++                model.as_deref(),
++            )
++            .await
++        }
++        None => crate::thread_spawn::spawn(&session, &step_context, &call_id, request).await,
++    }
+     .map_err(|err| match err {
+         ThreadSpawnError::Preparation(message) => FunctionCallError::RespondToModel(message),
+         ThreadSpawnError::Backend(err) => {
+@@ -198,20 +215,20 @@ impl CoreToolRuntime for Handler {
+     }
+ }
+ 
+-#[derive(Debug, Deserialize)]
++#[derive(Debug, Clone, Deserialize)]
+ #[serde(deny_unknown_fields)]
+-struct SpawnAgentArgs {
+-    message: String,
+-    task_name: String,
+-    agent_type: Option<String>,
+-    model: Option<String>,
+-    reasoning_effort: Option<ReasoningEffort>,
+-    fork_turns: Option<String>,
+-    fork_context: Option<bool>,
++pub(super) struct SpawnAgentArgs {
++    pub(super) message: String,
++    pub(super) task_name: String,
++    pub(super) agent_type: Option<String>,
++    pub(super) model: Option<String>,
++    pub(super) reasoning_effort: Option<ReasoningEffort>,
++    pub(super) fork_turns: Option<String>,
++    pub(super) fork_context: Option<bool>,
+ }
+ 
+ impl SpawnAgentArgs {
+-    fn fork_mode(&self) -> Result<Option<SpawnAgentForkMode>, FunctionCallError> {
++    pub(super) fn fork_mode(&self) -> Result<Option<SpawnAgentForkMode>, FunctionCallError> {
+         if self.fork_context.is_some() {
+             return Err(FunctionCallError::RespondToModel(
+                 "fork_context is not supported in MultiAgentV2; use fork_turns instead".to_string(),
+diff --git a/codex-rs/core/src/tools/multi_agent_tool.rs b/codex-rs/core/src/tools/multi_agent_tool.rs
+index 3e8e7741..acef65b8 100644
+--- a/codex-rs/core/src/tools/multi_agent_tool.rs
++++ b/codex-rs/core/src/tools/multi_agent_tool.rs
+@@ -25,6 +25,18 @@ pub(super) fn multi_agent_v2_handler(
+     description_override: Option<&str>,
+     parameters_override: Option<&str>,
+ ) -> Arc<dyn CoreToolRuntime> {
++    let parameters_override = if matches!(
++        handler.tool_name().name.as_str(),
++        "prepare_agent_spawn"
++            | "prepare_agent_target"
++            | "spawn_agent_plaintext"
++            | "send_message_plaintext"
++            | "followup_task_plaintext"
++    ) {
++        None
++    } else {
++        parameters_override
++    };
+     let parameters_override = parameters_override.map(|parameters| -> Result<JsonSchema, &str> {
+         let mut parameters = codex_tools::parse_catalog_tool_parameters(parameters)?;
+         if let ToolSpec::Function(tool) = handler.spec()
 diff --git a/codex-rs/core/src/tools/parallel.rs b/codex-rs/core/src/tools/parallel.rs
 index ffb17eb8..25fdf602 100644
 --- a/codex-rs/core/src/tools/parallel.rs
@@ -507,7 +1948,7 @@ index ffb17eb8..25fdf602 100644
          let recorded_call = recorder.prepare_direct_call(&call, &source, &self.step_context);
          let step_context = Arc::clone(&self.step_context);
 diff --git a/codex-rs/core/src/tools/router.rs b/codex-rs/core/src/tools/router.rs
-index 36fbfe44..e379e9d5 100644
+index 36fbfe44..3608a7bc 100644
 --- a/codex-rs/core/src/tools/router.rs
 +++ b/codex-rs/core/src/tools/router.rs
 @@ -17,6 +17,7 @@ use crate::tools::registry::ToolExposure;
@@ -518,32 +1959,17 @@ index 36fbfe44..e379e9d5 100644
  use codex_otel::SessionTelemetry;
  use codex_otel::TOOL_REGISTRATIONS_METRIC;
  use codex_otel::TOOL_REGISTRATIONS_METRIC_BUCKETS;
-@@ -53,16 +54,35 @@ pub struct ToolCall {
+@@ -53,16 +54,40 @@ pub struct ToolCall {
  }
  
  impl ToolCall {
 -    pub(crate) fn direct_source(&self) -> ToolCallSource {
 -        if self.tool_name.namespace.as_deref() == Some("collaboration")
--            && matches!(
--                self.tool_name.name.as_str(),
--                "spawn_agent" | "send_message" | "followup_task"
--            )
--            && self
--                .encrypted_function_args
--                .as_ref()
--                .is_some_and(Vec::is_empty)
-+    /// Classifies a collaboration call as plaintext or encrypted delivery.
-+    ///
-+    /// Upstream selects the plaintext path only for an explicit empty
-+    /// `encrypted_function_args` marker, which is a backend-supplied signal. A third-party
-+    /// Responses provider never emits the field at all, so a deployment that configures
-+    /// `features.multi_agent_v2.message_delivery = "plaintext"` treats the ABSENT marker as
-+    /// plaintext for the three collaboration message tools. Real ciphertext
-+    /// (`Some(non-empty)`) is never downgraded, and the upstream `Some([])` marker keeps
-+    /// working unchanged.
++    /// Backend plaintext markers retain their native meaning. An absent marker selects
++    /// plaintext only for fixed, capability-bound collaboration tools.
 +    pub(crate) fn direct_source(
 +        &self,
-+        message_delivery: MultiAgentMessageDelivery,
++        _message_delivery: MultiAgentMessageDelivery,
 +        tool_namespace: Option<&str>,
 +    ) -> ToolCallSource {
 +        let is_message_tool = matches!(
@@ -551,21 +1977,35 @@ index 36fbfe44..e379e9d5 100644
 +            "spawn_agent" | "send_message" | "followup_task"
 +        );
 +        let namespace = self.tool_name.namespace.as_deref();
++        let is_configured_namespace = match tool_namespace {
++            Some(configured) => namespace == Some(configured),
++            None => self.tool_name.is_default_namespace(),
++        };
 +        let is_official_message = namespace == Some("collaboration") && is_message_tool;
-+        let is_configured_message = namespace == tool_namespace && is_message_tool;
++        let is_configured_message = is_configured_namespace && is_message_tool;
 +        let backend_plaintext_marker = self
 +            .encrypted_function_args
 +            .as_ref()
 +            .is_some_and(Vec::is_empty);
-+        let configured_plaintext = message_delivery == MultiAgentMessageDelivery::Plaintext
-+            && self.encrypted_function_args.is_none();
++        let is_bound_plaintext_message = is_configured_namespace
+             && matches!(
+                 self.tool_name.name.as_str(),
+-                "spawn_agent" | "send_message" | "followup_task"
++                "spawn_agent_plaintext" | "send_message_plaintext" | "followup_task_plaintext"
+             )
+             && self
+                 .encrypted_function_args
+                 .as_ref()
+-                .is_some_and(Vec::is_empty)
++                .is_none_or(Vec::is_empty);
 +        if (is_official_message && backend_plaintext_marker)
-+            || (is_configured_message && (backend_plaintext_marker || configured_plaintext))
++            || (is_configured_message && backend_plaintext_marker)
++            || is_bound_plaintext_message
          {
              ToolCallSource::DirectPlaintextMessage
          } else {
 diff --git a/codex-rs/core/src/tools/router_tests.rs b/codex-rs/core/src/tools/router_tests.rs
-index 498fe970..7aafc0cf 100644
+index 498fe970..9ba97b3d 100644
 --- a/codex-rs/core/src/tools/router_tests.rs
 +++ b/codex-rs/core/src/tools/router_tests.rs
 @@ -19,6 +19,7 @@ use codex_extension_api::ExtensionRegistryBuilder;
@@ -576,7 +2016,7 @@ index 498fe970..7aafc0cf 100644
  use codex_protocol::DEFAULT_FUNCTION_NAMESPACE;
  use codex_protocol::dynamic_tools::DynamicToolFunctionSpec;
  use codex_protocol::dynamic_tools::DynamicToolNamespaceSpec;
-@@ -59,6 +60,112 @@ fn tool_log_payload_redacts_plaintext_multi_agent_messages() {
+@@ -59,6 +60,187 @@ fn tool_log_payload_redacts_plaintext_multi_agent_messages() {
      );
  }
  
@@ -591,18 +2031,14 @@ index 498fe970..7aafc0cf 100644
 +    }
 +}
 +
-+/// A third-party Responses provider never emits `encrypted_function_args`, so the upstream
-+/// `Some([])` marker is absent and plaintext delivery would be unreachable. Configuring
-+/// `message_delivery = "plaintext"` makes the absent marker select the plaintext path
-+/// (openai/codex#34833, #36376, #46939).
 +#[test]
-+fn plaintext_policy_routes_absent_marker_to_plaintext() {
++fn legacy_plaintext_policy_keeps_native_absent_marker_encrypted() {
 +    for tool in ["spawn_agent", "send_message", "followup_task"] {
 +        assert_eq!(
 +            collaboration_call(tool, /*encrypted_function_args*/ None)
 +                .direct_source(MultiAgentMessageDelivery::Plaintext, Some("collaboration")),
-+            ToolCallSource::DirectPlaintextMessage,
-+            "{tool} should be plaintext under the plaintext policy"
++            ToolCallSource::Direct,
++            "{tool} requires an explicit backend marker"
 +        );
 +    }
 +}
@@ -657,7 +2093,7 @@ index 498fe970..7aafc0cf 100644
 +            };
 +            assert_eq!(
 +                call.direct_source(MultiAgentMessageDelivery::Plaintext, namespace),
-+                ToolCallSource::DirectPlaintextMessage,
++                ToolCallSource::Direct,
 +            );
 +            assert_eq!(
 +                call.direct_source(MultiAgentMessageDelivery::Encrypted, namespace),
@@ -686,10 +2122,89 @@ index 498fe970..7aafc0cf 100644
 +    }
 +}
 +
++#[test]
++fn fixed_plaintext_tools_preserve_ciphertext_and_namespace_boundaries() {
++    for tool in [
++        "spawn_agent_plaintext",
++        "send_message_plaintext",
++        "followup_task_plaintext",
++    ] {
++        for namespace in [None, Some("agents"), Some("collaboration")] {
++            let mut call = collaboration_call(tool, None);
++            call.tool_name = match namespace {
++                Some(namespace) => ToolName::namespaced(namespace, tool),
++                None => ToolName::plain(tool),
++            };
++            assert_eq!(
++                call.direct_source(Default::default(), namespace),
++                ToolCallSource::DirectPlaintextMessage
++            );
++            call.encrypted_function_args = Some(vec!["real-ciphertext".to_string()]);
++            assert_eq!(
++                call.direct_source(Default::default(), namespace),
++                ToolCallSource::Direct
++            );
++            call.encrypted_function_args = None;
++            call.tool_name = ToolName::namespaced("mcp_other", tool);
++            assert_eq!(
++                call.direct_source(Default::default(), namespace),
++                ToolCallSource::Direct
++            );
++        }
++    }
++}
++
++#[test]
++fn build_tool_call_routes_bound_plaintext_after_default_namespace_normalization() {
++    for tool in [
++        "spawn_agent_plaintext",
++        "send_message_plaintext",
++        "followup_task_plaintext",
++    ] {
++        for namespace in [
++            None,
++            Some(""),
++            Some(DEFAULT_FUNCTION_NAMESPACE),
++            Some("agents"),
++        ] {
++            for marker in [
++                None,
++                Some(vec![]),
++                Some(vec!["real-ciphertext".to_string()]),
++            ] {
++                let ciphertext = marker.as_ref().is_some_and(|values| !values.is_empty());
++                let call = ToolRouter::build_tool_call(ResponseItem::FunctionCall {
++                    status: None,
++                    encrypted_content: None,
++                    id: None,
++                    name: tool.to_string(),
++                    namespace: namespace.map(str::to_string),
++                    arguments: "{}".to_string(),
++                    encrypted_function_args: marker,
++                    call_id: "bound-plaintext".to_string(),
++                    internal_chat_message_metadata_passthrough: None,
++                })
++                .expect("build call")
++                .expect("function call");
++                let configured = (namespace == Some("agents")).then_some("agents");
++                assert_eq!(
++                    call.direct_source(Default::default(), configured),
++                    if ciphertext {
++                        ToolCallSource::Direct
++                    } else {
++                        ToolCallSource::DirectPlaintextMessage
++                    },
++                    "{tool} in {namespace:?}",
++                );
++            }
++        }
++    }
++}
++
  impl codex_extension_api::ToolContributor for ExtensionEchoContributor {
      fn tools(
          &self,
-@@ -230,7 +337,10 @@ async fn build_tool_call_uses_namespace_for_registry_name() -> anyhow::Result<()
+@@ -230,7 +412,10 @@ async fn build_tool_call_uses_namespace_for_registry_name() -> anyhow::Result<()
      );
      assert_eq!(call.call_id, "call-namespace");
      assert_eq!(call.encrypted_function_args, Some(Vec::new()));
@@ -702,10 +2217,47 @@ index 498fe970..7aafc0cf 100644
          ToolPayload::Function { arguments } => {
              assert_eq!(arguments, "{}");
 diff --git a/codex-rs/core/src/tools/spec_plan.rs b/codex-rs/core/src/tools/spec_plan.rs
-index 2602fcb9..1563803e 100644
+index 2602fcb9..89e098d5 100644
 --- a/codex-rs/core/src/tools/spec_plan.rs
 +++ b/codex-rs/core/src/tools/spec_plan.rs
-@@ -1466,6 +1466,7 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
+@@ -49,6 +49,7 @@ use crate::tools::handlers::multi_agents_v2::ListAgentsHandler as ListAgentsHand
+ use crate::tools::handlers::multi_agents_v2::SendMessageHandler as SendMessageHandlerV2;
+ use crate::tools::handlers::multi_agents_v2::SpawnAgentHandler as SpawnAgentHandlerV2;
+ use crate::tools::handlers::multi_agents_v2::WaitAgentHandler as WaitAgentHandlerV2;
++use crate::tools::handlers::multi_agents_v2::plaintext;
+ use crate::tools::handlers::tool_search_spec::ToolSearchSourceListing;
+ use crate::tools::handlers::view_image_spec::ViewImageToolOptions;
+ use crate::tools::hosted_spec::WebSearchToolOptions;
+@@ -105,6 +106,7 @@ const IMAGEGEN_TOOL_NAME: &str = "imagegen";
+ 
+ #[derive(Clone, Copy)]
+ struct CoreToolPlanContext<'a> {
++    collaboration_profiles: Option<&'a plaintext::ProfileStore>,
+     tool_policy: &'a codex_extension_api::ToolPolicy,
+     turn_context: &'a TurnContext,
+     model_info: &'a ModelInfo,
+@@ -135,7 +137,12 @@ pub(crate) fn build_tool_router(
+         .services
+         .thread_extension_data
+         .get::<crate::WaitForEnvironmentToolConfig>();
++    let collaboration_profiles = session
++        .services
++        .thread_extension_data
++        .get::<plaintext::ProfileStore>();
+     let context = CoreToolPlanContext {
++        collaboration_profiles: collaboration_profiles.as_deref(),
+         tool_policy: &session.tool_policy,
+         turn_context,
+         model_info,
+@@ -303,6 +310,7 @@ pub(crate) fn build_core_tool_registry(
+     let default_agent_type_description =
+         crate::agent::role::spawn_tool_spec::build(&std::collections::BTreeMap::new());
+     let context = CoreToolPlanContext {
++        collaboration_profiles: None,
+         tool_policy: &Default::default(),
+         turn_context,
+         model_info,
+@@ -1466,33 +1474,92 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
                  ToolExposure::Direct
              };
              let tool_namespace = turn_context.config.multi_agent_v2.tool_namespace.as_deref();
@@ -713,15 +2265,112 @@ index 2602fcb9..1563803e 100644
              let agent_type_description =
                  agent_type_description(turn_context, context.default_agent_type_description);
              let hide_spawn_agent_metadata =
-@@ -1492,6 +1493,7 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
-                                 .multi_agent_v2
-                                 .usage_hint_text
-                                 .clone(),
-+                            message_delivery,
-                         },
+                 turn_context.config.multi_agent_v2.hide_spawn_agent_metadata;
++            let spawn_options = SpawnAgentToolOptions {
++                available_models: turn_context.available_models.clone(),
++                multi_agent_version: turn_context.multi_agent_version,
++                model_catalog_in_context: turn_context
++                    .config
++                    .features
++                    .enabled(Feature::ModelCatalogInContext),
++                agent_type_description,
++                expose_agent_type: !turn_context.config.agent_roles.is_empty(),
++                hide_agent_type_model_reasoning: hide_spawn_agent_metadata,
++                expose_spawn_agent_model_overrides: turn_context
++                    .config
++                    .multi_agent_v2
++                    .expose_spawn_agent_model_overrides,
++                usage_hint_text: turn_context.config.multi_agent_v2.usage_hint_text.clone(),
++                message_delivery,
++            };
++            let plaintext_preparation_enabled = turn_context.config.multi_agent_v2.message_delivery
++                == codex_features::MultiAgentMessageDelivery::Plaintext
++                || turn_context.config.requires_plaintext_collaboration()
++                || turn_context
++                    .config
++                    .agent_roles
++                    .values()
++                    .any(|role| role.config_file.is_some())
++                || turn_context
++                    .config
++                    .model_providers
++                    .values()
++                    .any(|provider| {
++                        provider
++                            .capabilities
++                            .and_then(|capabilities| capabilities.collaboration_transport)
++                            == Some(codex_model_provider_info::CollaborationTransport::Plaintext)
++                    });
++            if plaintext_preparation_enabled {
++                registry.register_trusted_with_exposure(
++                    multi_agent_v2_handler(
++                        plaintext::PrepareSpawnHandler(spawn_options.clone()),
++                        tool_namespace,
++                        None,
++                        None,
++                    ),
++                    exposure,
++                );
++                if !turn_context.config.multi_agent_v2.disable_direct_message {
++                    registry.register_trusted_with_exposure(
++                        multi_agent_v2_handler(
++                            plaintext::PrepareTargetHandler,
++                            tool_namespace,
++                            None,
++                            None,
++                        ),
++                        exposure,
++                    );
++                }
++            }
++            if let Some(profiles) = context.collaboration_profiles {
++                for operation in [
++                    plaintext::PlaintextOperation::Spawn,
++                    plaintext::PlaintextOperation::Send,
++                    plaintext::PlaintextOperation::Followup,
++                ] {
++                    if turn_context.config.multi_agent_v2.disable_direct_message
++                        && !matches!(operation, plaintext::PlaintextOperation::Spawn)
++                    {
++                        continue;
++                    }
++                    if let Some(handler) = plaintext::PlaintextHandler::new(operation, profiles) {
++                        // Profile enums are harness-owned and cannot be replaced by a catalog.
++                        registry.register_trusted_with_exposure(
++                            multi_agent_v2_handler(handler, tool_namespace, None, None),
++                            exposure,
++                        );
++                    }
++                }
++            }
+             registry.register_trusted_with_exposure(
+                 multi_agent_v2_handler(
+                     SpawnAgentHandlerV2::new(
+-                        SpawnAgentToolOptions {
+-                            available_models: turn_context.available_models.clone(),
+-                            multi_agent_version: turn_context.multi_agent_version,
+-                            model_catalog_in_context: turn_context
+-                                .config
+-                                .features
+-                                .enabled(Feature::ModelCatalogInContext),
+-                            agent_type_description,
+-                            expose_agent_type: !turn_context.config.agent_roles.is_empty(),
+-                            hide_agent_type_model_reasoning: hide_spawn_agent_metadata,
+-                            expose_spawn_agent_model_overrides: turn_context
+-                                .config
+-                                .multi_agent_v2
+-                                .expose_spawn_agent_model_overrides,
+-                            usage_hint_text: turn_context
+-                                .config
+-                                .multi_agent_v2
+-                                .usage_hint_text
+-                                .clone(),
+-                        },
++                        spawn_options,
                          spawn_agent_description.map(str::to_owned),
                      ),
-@@ -1506,7 +1508,7 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
+                     tool_namespace,
+@@ -1506,7 +1573,7 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
              if !turn_context.config.multi_agent_v2.disable_direct_message {
                  registry.register_trusted_with_exposure(
                      multi_agent_v2_handler(
@@ -730,7 +2379,7 @@ index 2602fcb9..1563803e 100644
                          tool_namespace,
                          model_messages.multi_agent_tool_description_override("send_message"),
                          model_messages.multi_agent_tool_parameters_override("send_message"),
-@@ -1515,7 +1517,7 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
+@@ -1515,7 +1582,7 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
                  );
                  registry.register_trusted_with_exposure(
                      multi_agent_v2_handler(
@@ -739,7 +2388,7 @@ index 2602fcb9..1563803e 100644
                          tool_namespace,
                          model_messages.multi_agent_tool_description_override("followup_task"),
                          model_messages.multi_agent_tool_parameters_override("followup_task"),
-@@ -1573,6 +1575,7 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
+@@ -1573,6 +1640,7 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
                      hide_agent_type_model_reasoning: false,
                      expose_spawn_agent_model_overrides: true,
                      usage_hint_text: turn_context.config.multi_agent_v2.usage_hint_text.clone(),
@@ -748,41 +2397,35 @@ index 2602fcb9..1563803e 100644
                  exposure,
              );
 diff --git a/codex-rs/features/src/feature_configs.rs b/codex-rs/features/src/feature_configs.rs
-index 1995ea99..f207d9d6 100644
+index 1995ea99..4107e08b 100644
 --- a/codex-rs/features/src/feature_configs.rs
 +++ b/codex-rs/features/src/feature_configs.rs
-@@ -298,6 +298,23 @@ impl FeatureConfig for GuardianV3ConfigToml {
+@@ -298,6 +298,19 @@ impl FeatureConfig for GuardianV3ConfigToml {
      }
  }
  
-+/// How a multi-agent V2 collaboration task reaches the child's model.
-+///
-+/// Codex delivers the task as an `agent_message` response item, a first-party OpenAI Responses
-+/// type. Only OpenAI's backend renders it; a third-party Responses endpoint ignores the item, so
-+/// the child never sees its assignment (openai/codex#34833, #36376, #46939).
++/// Legacy visibility preference for multi-agent V2 plaintext preparation tools.
++/// Actual transport is authorized by the resolved recipient provider capability.
 +#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq, JsonSchema)]
 +#[serde(rename_all = "snake_case")]
 +pub enum MultiAgentMessageDelivery {
-+    /// Send the payload as encrypted content, unchanged upstream behavior.
++    /// Retain the native encrypted tools.
 +    #[default]
 +    Encrypted,
-+    /// Send the task as an ordinary plaintext `message`/`user` item, the shape every
-+    /// Responses-compatible provider understands. Delivery is already plaintext on a
-+    /// non-OpenAI backend, so nothing is decrypted and nothing is lost from the rollout.
++    /// Also expose preparation tools. This setting never authorizes a recipient
++    /// whose effective provider lacks an explicit plaintext capability.
 +    Plaintext,
 +}
 +
  #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
  #[serde(deny_unknown_fields)]
  pub struct MultiAgentV2ConfigToml {
-@@ -359,6 +376,12 @@ pub struct MultiAgentV2ConfigToml {
+@@ -359,6 +372,10 @@ pub struct MultiAgentV2ConfigToml {
      pub message_board_remote: Option<RemoteMessageBoardConfigToml>,
      #[serde(skip_serializing_if = "Option::is_none")]
      pub non_code_mode_only: Option<bool>,
-+    /// How collaboration task messages reach the child's model. Defaults to `encrypted`.
-+    ///
-+    /// Set to `plaintext` when the child runs on a provider that does not render Codex's
-+    /// first-party `agent_message` item. See [`MultiAgentMessageDelivery`].
++    /// Legacy preparation-tool visibility preference. Defaults to `encrypted`.
++    /// Recipient capabilities independently authorize plaintext transport.
 +    #[serde(skip_serializing_if = "Option::is_none")]
 +    pub message_delivery: Option<MultiAgentMessageDelivery>,
  }
@@ -812,6 +2455,169 @@ index c791fb46..0199d4c0 100644
          }))
      );
  }
+diff --git a/codex-rs/model-provider-info/src/capabilities.rs b/codex-rs/model-provider-info/src/capabilities.rs
+index 18db46cf..287540d6 100644
+--- a/codex-rs/model-provider-info/src/capabilities.rs
++++ b/codex-rs/model-provider-info/src/capabilities.rs
+@@ -11,12 +11,22 @@ use serde::Serialize;
+ #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq, JsonSchema)]
+ #[schemars(deny_unknown_fields)]
+ pub struct ModelProviderCapabilities {
++    /// Explicit collaboration argument transport. Omission retains encrypted delivery.
++    pub collaboration_transport: Option<CollaborationTransport>,
+     /// Whether hosted web search may access the live web.
+     pub external_web_access: Option<bool>,
+     /// Remote context-compaction protocol; omission preserves provider defaults.
+     pub remote_compaction: Option<RemoteCompactionSupport>,
+ }
+ 
++/// Transport accepted by the effective recipient provider for collaboration messages.
++#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, JsonSchema)]
++#[serde(rename_all = "snake_case")]
++pub enum CollaborationTransport {
++    Encrypted,
++    Plaintext,
++}
++
+ /// Remote context-compaction protocols supported by a model provider.
+ #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, JsonSchema)]
+ #[serde(rename_all = "snake_case")]
+diff --git a/codex-rs/model-provider-info/src/lib.rs b/codex-rs/model-provider-info/src/lib.rs
+index 9bf505df..5b350749 100644
+--- a/codex-rs/model-provider-info/src/lib.rs
++++ b/codex-rs/model-provider-info/src/lib.rs
+@@ -37,6 +37,7 @@ use std::time::Duration;
+ mod capabilities;
+ mod gateway_oauth;
+ mod oauth_session;
++pub use capabilities::CollaborationTransport;
+ pub use capabilities::ModelProviderCapabilities;
+ pub use capabilities::RemoteCompactionSupport;
+ pub use gateway_oauth::GatewayOAuthConfig;
+diff --git a/codex-rs/model-provider/src/amazon_bedrock/mod.rs b/codex-rs/model-provider/src/amazon_bedrock/mod.rs
+index a441d270..91817995 100644
+--- a/codex-rs/model-provider/src/amazon_bedrock/mod.rs
++++ b/codex-rs/model-provider/src/amazon_bedrock/mod.rs
+@@ -279,6 +279,8 @@ impl ModelProvider for AmazonBedrockModelProvider {
+ 
+     fn capabilities(&self) -> ProviderCapabilities {
+         ProviderCapabilities {
++            collaboration_transport: ProviderCapabilities::from_config(&self.info)
++                .collaboration_transport,
+             reasoning_summaries: true,
+             image_generation: false,
+             web_search: self.endpoint == BedrockEndpoint::Mantle,
+@@ -699,6 +701,8 @@ mod tests {
+         assert_eq!(
+             provider.capabilities(),
+             ProviderCapabilities {
++                collaboration_transport:
++                    codex_model_provider_info::CollaborationTransport::Encrypted,
+                 reasoning_summaries: true,
+                 image_generation: false,
+                 web_search: true,
+@@ -718,6 +722,8 @@ mod tests {
+         assert_eq!(
+             provider.capabilities(),
+             ProviderCapabilities {
++                collaboration_transport:
++                    codex_model_provider_info::CollaborationTransport::Encrypted,
+                 reasoning_summaries: true,
+                 image_generation: false,
+                 web_search: false,
+diff --git a/codex-rs/model-provider/src/capabilities.rs b/codex-rs/model-provider/src/capabilities.rs
+index 311a83fe..2565fc27 100644
+--- a/codex-rs/model-provider/src/capabilities.rs
++++ b/codex-rs/model-provider/src/capabilities.rs
+@@ -1,6 +1,7 @@
+ //! Provider capability defaults and resolution of custom provider overrides.
+ 
+ use codex_api::is_azure_responses_provider;
++use codex_model_provider_info::CollaborationTransport;
+ use codex_model_provider_info::ModelProviderInfo;
+ use codex_model_provider_info::RemoteCompactionSupport;
+ 
+@@ -10,6 +11,7 @@ use codex_model_provider_info::RemoteCompactionSupport;
+ /// can further restrict the functionality exposed to the model.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub struct ProviderCapabilities {
++    pub collaboration_transport: CollaborationTransport,
+     /// Whether requests may include the Responses API `reasoning.summary` parameter.
+     pub reasoning_summaries: bool,
+     pub image_generation: bool,
+@@ -21,6 +23,7 @@ pub struct ProviderCapabilities {
+ impl Default for ProviderCapabilities {
+     fn default() -> Self {
+         Self {
++            collaboration_transport: CollaborationTransport::Encrypted,
+             reasoning_summaries: true,
+             image_generation: true,
+             web_search: true,
+@@ -44,6 +47,9 @@ impl ProviderCapabilities {
+         };
+         let overrides = info.capabilities.unwrap_or_default();
+         Self {
++            collaboration_transport: overrides
++                .collaboration_transport
++                .unwrap_or(CollaborationTransport::Encrypted),
+             external_web_access: overrides
+                 .external_web_access
+                 .unwrap_or(defaults.external_web_access),
+diff --git a/codex-rs/model-provider/src/capabilities_tests.rs b/codex-rs/model-provider/src/capabilities_tests.rs
+index c22c17f1..82c2fc30 100644
+--- a/codex-rs/model-provider/src/capabilities_tests.rs
++++ b/codex-rs/model-provider/src/capabilities_tests.rs
+@@ -3,6 +3,37 @@ use crate::create_model_provider;
+ use codex_model_provider_info::ModelProviderCapabilities;
+ use pretty_assertions::assert_eq;
+ 
++#[test]
++fn collaboration_transport_requires_an_explicit_capability() {
++    for mut info in [
++        ModelProviderInfo::default(),
++        ModelProviderInfo::create_openai_provider(None),
++        ModelProviderInfo {
++            name: "third-party".to_string(),
++            base_url: Some("https://provider.example/v1".to_string()),
++            ..Default::default()
++        },
++    ] {
++        assert_eq!(
++            ProviderCapabilities::from_config(&info).collaboration_transport,
++            CollaborationTransport::Encrypted
++        );
++        for transport in [
++            CollaborationTransport::Plaintext,
++            CollaborationTransport::Encrypted,
++        ] {
++            info.capabilities = Some(ModelProviderCapabilities {
++                collaboration_transport: Some(transport),
++                ..Default::default()
++            });
++            assert_eq!(
++                ProviderCapabilities::from_config(&info).collaboration_transport,
++                transport
++            );
++        }
++    }
++}
++
+ #[test]
+ fn capability_overrides_preserve_unspecified_provider_defaults() {
+     for info in [
+diff --git a/codex-rs/model-provider/src/gcp/mod.rs b/codex-rs/model-provider/src/gcp/mod.rs
+index 1367b240..2da27297 100644
+--- a/codex-rs/model-provider/src/gcp/mod.rs
++++ b/codex-rs/model-provider/src/gcp/mod.rs
+@@ -80,6 +80,8 @@ impl ModelProvider for GcpModelProvider {
+ 
+     fn capabilities(&self) -> ProviderCapabilities {
+         ProviderCapabilities {
++            collaboration_transport: ProviderCapabilities::from_config(&self.info)
++                .collaboration_transport,
+             reasoning_summaries: false,
+             image_generation: false,
+             web_search: false,
 diff --git a/codex-rs/protocol/src/protocol.rs b/codex-rs/protocol/src/protocol.rs
 index 8c419c53..edfdc337 100644
 --- a/codex-rs/protocol/src/protocol.rs

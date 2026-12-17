@@ -49,32 +49,7 @@ This overlay keeps the existing encrypted protocol for all targets.
 
 ## Optional Codex runtime plaintext patch
 
-For an OpenAI parent calling a child that is explicitly known not to support
-OpenAI encrypted collaboration arguments, apply
-`recovery/codex-v2-plaintext.patch` to the matching OpenAI Codex source checkout
-and launch that patched runtime with `CODEX_V2_PLAINTEXT=1`. The patch changes
-both the `spawn_agent`, `send_message`, and `followup_task` schemas and their
-delivery path. Without the environment variable, encrypted delivery remains
-unchanged. Unknown targets must keep the variable unset; the Codex++ gateway
-cannot safely infer a child's capability.
-
-Run `recovery/Test-CodexPlaintext.ps1 -Source <clean Codex checkout>` to verify
-application, formatting, and reversible cleanup. The test refuses a dirty
-checkout and never changes the source after a successful run.
-
-The earlier configuration-backed prototype,
-`recovery/codex-v2-message-delivery.patch`, is applied by
-`recovery/Apply-Codex-MessageDelivery.ps1`. It adds
-`[features.multi_agent_v2].message_delivery = "plaintext"` to control schema
-annotations and argument routing, but does not persist a portable-message
-decision or change replay to ordinary user messages. Run
-`recovery/Test-CodexMessageDelivery.ps1 -Source <clean Codex checkout>` to
-verify reversible application. The full patch is pinned to Codex base revision
-`065e18b04021008e2e7d504db8dc50275f589f73`; unknown revisions fail closed. The
-default remains `encrypted`.
-
-For the complete portable-message implementation, use
-`recovery/codex-v2-portable-message-delivery.patch` with
+Use `recovery/codex-v2-portable-message-delivery.patch` with
 `recovery/Apply-CodexPortableMessage.ps1`. This version is based on official
 Codex `rust-v0.166.0` commit
 `6ff1e1ca3b30fc8b914720681fcf5fe62e95f856` and additionally records the
@@ -82,12 +57,30 @@ plaintext decision on each communication, rendering it as a normal user message
 on replay instead of an OpenAI-only `agent_message`. Verify it with
 `recovery/Test-CodexPortableMessage.ps1 -Source <clean Codex checkout>`.
 
-These optional runtime patches require an explicit deployment setting. They
-do not discover effective child-target capabilities and do not by themselves
-complete issue #6. Keep encrypted delivery for targets with unknown capability.
+The portable patch reads the effective recipient provider's explicit
+`capabilities.collaboration_transport = "plaintext"` setting. Preparation tools
+resolve the child configuration or existing canonical target before a plaintext
+producer is exposed. The returned profile binds the target and the subsequent
+plaintext tool schema accepts that profile and a message. Execution verifies the
+effective capability again. Unknown capabilities retain encrypted delivery.
+
+The original collaboration tools keep their encrypted schemas. The
+`message_delivery` prototype setting alone does not authorize portable delivery.
 The portable patch recognizes the configured tool namespace (including
 `agents`), preserves genuine ciphertext, and retains the official empty-marker
-behavior.
+behavior. Capability-gating acceptance requires runtime and live wire checks.
+
+For example, in the existing configuration of a custom provider that requires
+plaintext collaboration, add the following capability. Omit it for providers
+whose capabilities are unknown.
+
+```toml
+[model_providers.example.capabilities]
+collaboration_transport = "plaintext"
+```
+
+`codex-v2-plaintext.patch` and `codex-v2-message-delivery.patch` are historical
+prototypes with global switches. They are not suitable for mixed targets.
 
 ## Windows x64 package
 
@@ -140,19 +133,23 @@ implementation; use the runtime's Rust tests and a captured live request to
 validate actual delivery.
 
 For a live check, use a disposable Codex home and an empty working directory.
-Configure `wire_api = "responses"`, `env_key = "OPENAI_API_KEY"`, an explicitly
-plaintext `agents` namespace, and a `worker` role with the model under test.
+Configure `wire_api = "responses"`, `env_key = "OPENAI_API_KEY"`,
+`capabilities.collaboration_transport = "plaintext"` on the test provider, the
+`agents` tool namespace, and a `worker` role with the model under test.
 Give `PORTABLE_E2E_UPSTREAM_BASE_URL` the HTTPS Responses API base (including
-`/v1` where required), start `node recovery/Portable-E2E-Proxy.mjs`, and point the
-isolated provider at `http://127.0.0.1:18763/v1`. Run in PowerShell 7:
+`/v1` where required), start `node recovery/Portable-E2E-Proxy.mjs` with stdout
+redirected to a test log, and point the isolated provider at
+`http://127.0.0.1:18763/v1`. Run in PowerShell 7:
 
 ```powershell
 .\recovery\Test-PortableMessageLive.ps1 -Binary <patched-codex.exe> `
-    -IsolatedHome <disposable-directory> -WorkingDirectory <empty-directory>
+    -IsolatedHome <disposable-directory> -WorkingDirectory <empty-directory> `
+    -ProbeLog <test-log> -ChildModel <child-model>
 ```
 
 Set `PORTABLE_E2E_API_KEY` only in the test process environment. The runner finds
 the actual child rollout and requires both exact replies from the same child.
-The loopback probe logs request shape rather than request content; check that
-all three test messages reached the child as user messages with `input_text`
-and no encrypted part. Stop the probe after testing.
+The loopback probe logs request shape rather than request content. The runner
+checks that all three test messages reached the child as user messages with
+`input_text` and no encrypted part, and that both encrypted and profile-bound
+plaintext tool schemas were present. Stop the probe after testing.

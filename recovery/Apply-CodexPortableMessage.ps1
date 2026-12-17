@@ -25,4 +25,4 @@ git -C $root apply -- $patch
 if ($LASTEXITCODE -ne 0) {
     throw 'Could not apply the portable message patch.'
 }
-Write-Output 'Codex portable message patch applied. Set [features.multi_agent_v2].message_delivery = "plaintext" only for compatible targets.'
+Write-Output 'Codex portable message patch applied. Explicitly configure the recipient provider capabilities.collaboration_transport = "plaintext", then use the preparation tools and their bound plaintext profiles.'

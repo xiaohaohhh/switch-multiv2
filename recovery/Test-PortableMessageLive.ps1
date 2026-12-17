@@ -3,6 +3,8 @@ param(
     [Parameter(Mandatory)] [string] $Binary,
     [Parameter(Mandatory)] [string] $IsolatedHome,
     [Parameter(Mandatory)] [string] $WorkingDirectory,
+    [Parameter(Mandatory)] [string] $ProbeLog,
+    [Parameter(Mandatory)] [string] $ChildModel,
     [string] $ApiKeyEnvironmentVariable = 'PORTABLE_E2E_API_KEY'
 )
 
@@ -15,6 +17,8 @@ if ([string]::IsNullOrWhiteSpace($apiKey)) { throw 'The test API key environment
 if (-not (Test-Path -LiteralPath (Join-Path $homePath 'config.toml'))) {
     throw 'An isolated runtime configuration is required.'
 }
+$probePath = (Resolve-Path -LiteralPath $ProbeLog).ProviderPath
+$probeStart = @(Get-Content -LiteralPath $probePath).Count
 
 function Invoke-TestTurn([string] $Prompt, [string] $ThreadId) {
     $start = [Diagnostics.ProcessStartInfo]::new($binaryPath)
@@ -99,8 +103,9 @@ function Assert-ChildReply([string] $Path, [int] $AfterLine, [string] $Expected)
 
 $testStarted = [DateTime]::UtcNow
 $initial = Invoke-TestTurn @'
-This is a transport smoke test. Use agents.spawn_agent to start exactly one worker
-with task_name wire_child, agent_type worker, fork_turns none, and message
+This is a transport smoke test. First use agents.prepare_agent_spawn with
+task_name wire_child, agent_type worker, and fork_turns none. Then use the returned
+profile with agents.spawn_agent_plaintext to start exactly one worker with message
 "Reply with exactly PORTABLE_WIRE_CHILD_OK. Keep the session available for follow-up."
 Wait for its actual reply. Do not close it. Your final answer must contain
 PORTABLE_WIRE_CHILD_OK and its agent path. Do not change any files.
@@ -113,13 +118,44 @@ Write-Output "Initial child turn passed. Parent thread: $thread"
 
 $null = Invoke-TestTurn -ThreadId $thread -Prompt @'
 Continue the transport test using the same existing wire_child. First use
-agents.send_message to send exactly PARENT_MESSAGE_TOKEN_7K. Then use
-agents.followup_task to ask it to reply with the token it just received followed
-by FOLLOWUP_TOKEN_9M. Wait for its actual response and echo both tokens in your
+agents.prepare_agent_target for /root/wire_child. Use the returned profile with
+agents.send_message_plaintext to send exactly PARENT_MESSAGE_TOKEN_7K. Then use
+agents.followup_task_plaintext with that profile to ask it to reply with the token
+it just received followed by FOLLOWUP_TOKEN_9M. Wait for its actual response and echo both tokens in your
 final answer. Do not start a new child and do not change any files.
 '@
 if ((Find-ChildRollout $thread) -ne $child) {
     throw 'The resumed test did not keep the same child.'
 }
 $null = Assert-ChildReply $child $afterInitial 'PARENT_MESSAGE_TOKEN_7K FOLLOWUP_TOKEN_9M'
-Write-Output 'Resumed child turn passed. Inspect the wire probe to verify user messages without encrypted parts.'
+Write-Output 'Resumed child turn passed.'
+
+$requests = @(Get-Content -LiteralPath $probePath | Select-Object -Skip $probeStart |
+    Where-Object { $_.StartsWith('{') } | ForEach-Object { ConvertFrom-Json -InputObject $_ } |
+    Where-Object event -eq 'request')
+foreach ($marker in @('PORTABLE_WIRE_CHILD_OK', 'PARENT_MESSAGE_TOKEN_7K', 'FOLLOWUP_TOKEN_9M')) {
+    $items = @($requests | Where-Object model -CEQ $ChildModel | ForEach-Object { $_.input } |
+        Where-Object { $_.markers -ccontains $marker })
+    $portable = @($items | Where-Object {
+        $_.type -eq 'message' -and $_.role -eq 'user' -and
+        @($_.contentTypes).Count -eq 1 -and $_.contentTypes[0] -eq 'input_text' -and
+        -not $_.hasEncryptedContent
+    })
+    if ($portable.Count -eq 0 -or @($items | Where-Object {
+        $_.type -eq 'agent_message' -or $_.hasEncryptedContent
+    }).Count -gt 0) {
+        throw "Expected a portable user message without an encrypted part for $marker."
+    }
+}
+foreach ($name in @('spawn_agent', 'send_message', 'followup_task')) {
+    $encrypted = @($requests | ForEach-Object { $_.tools } |
+        Where-Object { $_.name -eq $name -and $_.messageEncrypted -and $_.boundProfiles -eq 0 })
+    $bound = @($requests | ForEach-Object { $_.tools } |
+        Where-Object {
+            $_.name -eq "${name}_plaintext" -and -not $_.messageEncrypted -and $_.boundProfiles -gt 0
+        })
+    if ($encrypted.Count -eq 0 -or $bound.Count -eq 0) {
+        throw "Expected both encrypted and capability-bound plaintext schemas for $name."
+    }
+}
+Write-Output 'Wire checks passed: original encrypted schemas retained; three portable messages reached the child.'

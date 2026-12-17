@@ -29,10 +29,13 @@ function safeRequestSummary(request, rawBody, requestId) {
     const visit = (value) => {
       if (!value || typeof value !== "object") return;
       if (typeof value.name === "string" &&
-          ["spawn_agent", "send_message", "followup_task"].includes(value.name)) {
+          ["spawn_agent", "send_message", "followup_task",
+            "spawn_agent_plaintext", "send_message_plaintext",
+            "followup_task_plaintext"].includes(value.name)) {
         tools.push({
           name: value.name,
           messageEncrypted: value.parameters?.properties?.message?.encrypted === true,
+          boundProfiles: value.parameters?.properties?.profile?.enum?.length ?? 0,
         });
       }
       if (Array.isArray(value)) value.forEach(visit);
