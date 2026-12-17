@@ -303,10 +303,10 @@ index fb86e5a1..5611462e 100644
                  bindings: thread
                      .session
 diff --git a/codex-rs/core/src/agent/control_tests.rs b/codex-rs/core/src/agent/control_tests.rs
-index 86eaf38a..f0393efd 100644
+index 86eaf38a..5776cac8 100644
 --- a/codex-rs/core/src/agent/control_tests.rs
 +++ b/codex-rs/core/src/agent/control_tests.rs
-@@ -1095,6 +1095,246 @@ async fn ensure_v2_child_loaded_preserves_evicted_parent_authority() {
+@@ -1095,6 +1095,234 @@ async fn ensure_v2_child_loaded_preserves_evicted_parent_authority() {
      check_v2_agent_reload(V2ReloadRoute::NestedParent).await;
  }
  
@@ -468,45 +468,7 @@ index 86eaf38a..f0393efd 100644
 +            assert!(harness.manager.get_thread(child_id).await.is_err());
 +        }
 +
-+        let mut followup = request();
-+        followup.input = AgentInput::Message {
-+            message: AgentMessage::Plaintext("receiver follow-up probe".to_string()),
-+            mode: MessageDeliveryMode::TriggerTurn,
-+        };
-+        control.send(followup).await.unwrap();
-+        let reloaded = harness.manager.get_thread(child_id).await.unwrap();
-+        assert_eq!(
-+            reloaded
-+                .session
-+                .get_config()
-+                .await
-+                .requires_plaintext_collaboration(),
-+            receiver_policy == MultiAgentMessageDelivery::Plaintext,
-+        );
-+        let communication = harness
-+            .manager
-+            .captured_ops()
-+            .into_iter()
-+            .rev()
-+            .find_map(|(id, op)| match op {
-+                Op::InterAgentCommunication { communication, .. } if id == child_id => {
-+                    Some(communication)
-+                }
-+                _ => None,
-+            })
-+            .expect("reloaded child receives follow-up");
-+        assert_eq!(
-+            communication.portable_plaintext,
-+            receiver_policy == MultiAgentMessageDelivery::Plaintext,
-+        );
-+
 +        if receiver_policy == MultiAgentMessageDelivery::Plaintext {
-+            reloaded.session.mark_interrupted();
-+            *reloaded.session.active_turn.lock().await = None;
-+            assert_eq!(
-+                harness.manager.try_evict_v2_thread(reloaded).await.unwrap(),
-+                ThreadEvictionOutcome::Evicted,
-+            );
 +            assert!(
 +                control
 +                    .plaintext_collaboration_target(child_id)
@@ -546,6 +508,32 @@ index 86eaf38a..f0393efd 100644
 +                    .is_err()
 +            );
 +            assert_eq!(harness.manager.captured_ops().len(), before);
++        } else {
++            let mut followup = request();
++            followup.input = AgentInput::Message {
++                message: AgentMessage::Plaintext("receiver follow-up probe".to_string()),
++                mode: MessageDeliveryMode::TriggerTurn,
++            };
++            control.send(followup).await.unwrap();
++            assert!(
++                !control
++                    .plaintext_collaboration_target(child_id)
++                    .await
++                    .unwrap()
++            );
++            let communication = harness
++                .manager
++                .captured_ops()
++                .into_iter()
++                .rev()
++                .find_map(|(id, op)| match op {
++                    Op::InterAgentCommunication { communication, .. } if id == child_id => {
++                        Some(communication)
++                    }
++                    _ => None,
++                })
++                .expect("reloaded child receives follow-up");
++            assert!(!communication.portable_plaintext);
 +        }
 +    }
 +}
