@@ -72,6 +72,15 @@ verify reversible application. The full patch is pinned to Codex base revision
 `065e18b04021008e2e7d504db8dc50275f589f73`; unknown revisions fail closed. The
 default remains `encrypted`.
 
+For the complete portable-message implementation, use
+`recovery/codex-v2-portable-message-delivery.patch` with
+`recovery/Apply-CodexPortableMessage.ps1`. This version is based on official
+Codex `rust-v0.166.0` commit
+`6ff1e1ca3b30fc8b914720681fcf5fe62e95f856` and additionally records the
+plaintext decision on each communication, rendering it as a normal user message
+on replay instead of an OpenAI-only `agent_message`. Verify it with
+`recovery/Test-CodexPortableMessage.ps1 -Source <clean Codex checkout>`.
+
 ## Windows x64 package
 
 The launcher supports the exact official v2.9.12 Windows x64 executable.
