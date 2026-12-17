@@ -61,6 +61,15 @@ Run `recovery/Test-CodexPlaintext.ps1 -Source <clean Codex checkout>` to verify
 application, formatting, and reversible cleanup. The test refuses a dirty
 checkout and never changes the source after a successful run.
 
+For the complete configuration-backed implementation, apply
+`recovery/codex-v2-message-delivery.patch` with
+`recovery/Apply-Codex-MessageDelivery.ps1`. It adds
+`[features.multi_agent_v2].message_delivery = "plaintext"`, records the choice
+on each inter-agent communication for replay stability, and renders opted-in
+plaintext tasks as ordinary user messages. Run
+`recovery/Test-CodexMessageDelivery.ps1 -Source <clean Codex checkout>` to
+verify reversible application. The default remains `encrypted`.
+
 ## Windows x64 package
 
 The launcher supports the exact official v2.9.12 Windows x64 executable.

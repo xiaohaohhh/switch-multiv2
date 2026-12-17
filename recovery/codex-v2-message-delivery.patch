@@ -1,0 +1,732 @@
+diff --git a/codex-rs/core/config.schema.json b/codex-rs/core/config.schema.json
+index 9cfd25d..aa1f1b6 100644
+--- a/codex-rs/core/config.schema.json
++++ b/codex-rs/core/config.schema.json
+@@ -3586,6 +3586,10 @@
+           ],
+           "description": "Use a session-scoped remote board instead of local storage."
+         },
++        "message_delivery": {
++          "$ref": "#/definitions/MultiAgentV2MessageDelivery",
++          "description": "Delivery mode for V2 inter-agent messages. Plaintext is intended only for debugging and may expose task content in session logs and to the provider."
++        },
+         "min_wait_timeout_ms": {
+           "format": "int64",
+           "maximum": 3600000.0,
+@@ -3632,6 +3636,25 @@
+       },
+       "type": "object"
+     },
++    "MultiAgentV2MessageDelivery": {
++      "description": "Controls whether V2 inter-agent messages use the provider's encrypted-content path.",
++      "oneOf": [
++        {
++          "description": "Keep messages on the encrypted-content path (the default).",
++          "enum": [
++            "encrypted"
++          ],
++          "type": "string"
++        },
++        {
++          "description": "Send readable messages for local debugging; session logs may contain task content.",
++          "enum": [
++            "plaintext"
++          ],
++          "type": "string"
++        }
++      ]
++    },
+     "NetworkDomainPermissionToml": {
+       "enum": [
+         "allow",
+@@ -9466,4 +9489,4 @@
+   },
+   "title": "ConfigToml",
+   "type": "object"
+-}
+\ No newline at end of file
++}
+diff --git a/codex-rs/core/src/agent/control_tests.rs b/codex-rs/core/src/agent/control_tests.rs
+index 71ed11e..6399c5f 100644
+--- a/codex-rs/core/src/agent/control_tests.rs
++++ b/codex-rs/core/src/agent/control_tests.rs
+@@ -1810,7 +1810,7 @@ async fn cold_resume_with_thread_instructions_preserves_lazy_v2_child_inheritanc
+             Arc::make_mut(&mut Arc::make_mut(&mut issuing_step).settings),
+             |selected| selected.request_country = issuing_country,
+         );
+-        SendMessageHandler
++        SendMessageHandler::default()
+             .handle(ToolInvocation {
+                 session: Arc::clone(session),
+                 turn,
+diff --git a/codex-rs/core/src/config/config_tests.rs b/codex-rs/core/src/config/config_tests.rs
+index 5cc3a89..d484a5a 100644
+--- a/codex-rs/core/src/config/config_tests.rs
++++ b/codex-rs/core/src/config/config_tests.rs
+@@ -12988,6 +12988,7 @@ async fn multi_agent_v2_config_from_feature_table() -> std::io::Result<()> {
+         codex_home.path().join(CONFIG_TOML_FILE),
+         r#"[features.multi_agent_v2]
+ enabled = true
++message_delivery = "plaintext"
+ max_concurrent_threads_per_session = 5
+ min_wait_timeout_ms = 2500
+ max_wait_timeout_ms = 120000
+@@ -13020,6 +13021,10 @@ max_concurrent_threads_per_session = 9
+         .await?;
+ 
+     assert!(config.features.enabled(Feature::MultiAgentV2));
++    assert_eq!(
++        config.multi_agent_v2.message_delivery,
++        codex_features::MultiAgentV2MessageDelivery::Plaintext
++    );
+     assert_eq!(config.multi_agent_v2.max_concurrent_threads_per_session, 5);
+     assert_eq!(config.multi_agent_v2.min_wait_timeout_ms, 2500);
+     assert_eq!(config.multi_agent_v2.max_wait_timeout_ms, 120000);
+@@ -13091,6 +13096,10 @@ enabled = true
+         config.multi_agent_v2,
+         resolve_multi_agent_v2_config(&ConfigToml::default())
+     );
++    assert_eq!(
++        config.multi_agent_v2.message_delivery,
++        codex_features::MultiAgentV2MessageDelivery::Encrypted
++    );
+     assert_eq!(
+         (
+             config.agent_max_threads,
+diff --git a/codex-rs/core/src/config/mod.rs b/codex-rs/core/src/config/mod.rs
+index fc84234..52f15f8 100644
+--- a/codex-rs/core/src/config/mod.rs
++++ b/codex-rs/core/src/config/mod.rs
+@@ -1467,6 +1467,7 @@ impl Default for CurrentTimeReminderConfig {
+ 
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+ pub struct MultiAgentV2Config {
++    pub message_delivery: codex_features::MultiAgentV2MessageDelivery,
+     pub max_concurrent_threads_per_session: usize,
+     pub min_wait_timeout_ms: i64,
+     pub max_wait_timeout_ms: i64,
+@@ -1493,6 +1494,7 @@ pub struct MultiAgentV2Config {
+ impl MultiAgentV2Config {
+     fn defaults_for_max_concurrency(max_concurrent_threads_per_session: usize) -> Self {
+         Self {
++            message_delivery: codex_features::MultiAgentV2MessageDelivery::Encrypted,
+             max_concurrent_threads_per_session,
+             min_wait_timeout_ms: DEFAULT_MULTI_AGENT_V2_MIN_WAIT_TIMEOUT_MS,
+             max_wait_timeout_ms: DEFAULT_MULTI_AGENT_V2_MAX_WAIT_TIMEOUT_MS,
+@@ -2987,6 +2989,9 @@ fn resolve_multi_agent_v2_config(config_toml: &ConfigToml) -> MultiAgentV2Config
+     let default_wait_timeout_ms = base
+         .and_then(|config| config.default_wait_timeout_ms)
+         .unwrap_or(default.default_wait_timeout_ms);
++    let message_delivery = base
++        .and_then(|config| config.message_delivery)
++        .unwrap_or(default.message_delivery);
+     let usage_hint_text = base
+         .and_then(|config| config.usage_hint_text.as_ref())
+         .cloned()
+@@ -3040,6 +3045,7 @@ fn resolve_multi_agent_v2_config(config_toml: &ConfigToml) -> MultiAgentV2Config
+         .unwrap_or(default.non_code_mode_only);
+ 
+     MultiAgentV2Config {
++        message_delivery,
+         max_concurrent_threads_per_session,
+         min_wait_timeout_ms,
+         max_wait_timeout_ms,
+diff --git a/codex-rs/core/src/tools/handlers/multi_agents_spec.rs b/codex-rs/core/src/tools/handlers/multi_agents_spec.rs
+index b6a8d11..989c6c3 100644
+--- a/codex-rs/core/src/tools/handlers/multi_agents_spec.rs
++++ b/codex-rs/core/src/tools/handlers/multi_agents_spec.rs
+@@ -1,5 +1,6 @@
+ use crate::agent::child_config::MAX_SPAWN_AGENT_MODEL_OVERRIDES;
+ use crate::agent::child_config::model_supports_multi_agent_backend;
++use codex_features::MultiAgentV2MessageDelivery;
+ use codex_protocol::openai_models::ModelPreset;
+ use codex_protocol::protocol::MultiAgentVersion;
+ use codex_tools::JsonSchema;
+@@ -32,6 +33,7 @@ pub struct SpawnAgentToolOptions {
+     pub expose_spawn_agent_model_overrides: bool,
+     pub expose_service_tier: bool,
+     pub multi_agent_version: MultiAgentVersion,
++    pub message_delivery: MultiAgentV2MessageDelivery,
+     pub model_catalog_in_context: bool,
+     pub usage_hint_text: Option<String>,
+ }
+@@ -46,6 +48,7 @@ impl Default for SpawnAgentToolOptions {
+             expose_spawn_agent_model_overrides: false,
+             expose_service_tier: false,
+             multi_agent_version: MultiAgentVersion::Disabled,
++            message_delivery: MultiAgentV2MessageDelivery::Encrypted,
+             model_catalog_in_context: false,
+             usage_hint_text: None,
+         }
+@@ -126,7 +129,8 @@ pub fn create_spawn_agent_tool_v2(
+         (options.expose_spawn_agent_model_overrides && !options.hide_agent_type_model_reasoning)
+             .then_some(SPAWN_AGENT_INHERITED_MODEL_GUIDANCE)
+     };
+-    let mut properties = spawn_agent_common_properties_v2(&options.agent_type_description);
++    let mut properties =
++        spawn_agent_common_properties_v2(&options.agent_type_description, options.message_delivery);
+     if !options.expose_agent_type {
+         properties.remove("agent_type");
+     }
+@@ -207,7 +211,7 @@ pub fn create_send_input_tool_v1() -> ToolSpec {
+     })
+ }
+ 
+-pub fn create_send_message_tool() -> ToolSpec {
++pub fn create_send_message_tool(message_delivery: MultiAgentV2MessageDelivery) -> ToolSpec {
+     let properties = BTreeMap::from([
+         (
+             "target".to_string(),
+@@ -217,10 +221,10 @@ pub fn create_send_message_tool() -> ToolSpec {
+         ),
+         (
+             "message".to_string(),
+-            JsonSchema::string(Some(
+-                "Message text to queue on the target agent.".to_string(),
+-            ))
+-            .with_encrypted(),
++            message_schema(
++                "Message text to queue on the target agent.",
++                message_delivery,
++            ),
+         ),
+     ]);
+ 
+@@ -239,7 +243,7 @@ pub fn create_send_message_tool() -> ToolSpec {
+     })
+ }
+ 
+-pub fn create_followup_task_tool() -> ToolSpec {
++pub fn create_followup_task_tool(message_delivery: MultiAgentV2MessageDelivery) -> ToolSpec {
+     let properties = BTreeMap::from([
+         (
+             "target".to_string(),
+@@ -250,10 +254,10 @@ pub fn create_followup_task_tool() -> ToolSpec {
+         ),
+         (
+             "message".to_string(),
+-            JsonSchema::string(Some(
+-                "Message text to send to the target agent.".to_string(),
+-            ))
+-            .with_encrypted(),
++            message_schema(
++                "Message text to send to the target agent.",
++                message_delivery,
++            ),
+         ),
+     ]);
+ 
+@@ -658,14 +662,14 @@ fn spawn_agent_common_properties_v1(agent_type_description: &str) -> BTreeMap<St
+     ])
+ }
+ 
+-fn spawn_agent_common_properties_v2(agent_type_description: &str) -> BTreeMap<String, JsonSchema> {
++fn spawn_agent_common_properties_v2(
++    agent_type_description: &str,
++    message_delivery: MultiAgentV2MessageDelivery,
++) -> BTreeMap<String, JsonSchema> {
+     BTreeMap::from([
+         (
+             "message".to_string(),
+-            JsonSchema::string(Some(
+-                "Initial plain-text task for the new agent.".to_string(),
+-            ))
+-            .with_encrypted(),
++            message_schema("Initial task for the new agent.", message_delivery),
+         ),
+         (
+             "agent_type".to_string(),
+@@ -695,6 +699,14 @@ fn spawn_agent_common_properties_v2(agent_type_description: &str) -> BTreeMap<St
+     ])
+ }
+ 
++fn message_schema(description: &str, delivery: MultiAgentV2MessageDelivery) -> JsonSchema {
++    let schema = JsonSchema::string(Some(description.to_string()));
++    match delivery {
++        MultiAgentV2MessageDelivery::Encrypted => schema.with_encrypted(),
++        MultiAgentV2MessageDelivery::Plaintext => schema,
++    }
++}
++
+ fn hide_spawn_agent_metadata_options(properties: &mut BTreeMap<String, JsonSchema>) {
+     properties.remove("agent_type");
+     properties.remove("model");
+diff --git a/codex-rs/core/src/tools/handlers/multi_agents_spec_tests.rs b/codex-rs/core/src/tools/handlers/multi_agents_spec_tests.rs
+index dd1a9d0..c300152 100644
+--- a/codex-rs/core/src/tools/handlers/multi_agents_spec_tests.rs
++++ b/codex-rs/core/src/tools/handlers/multi_agents_spec_tests.rs
+@@ -1,4 +1,5 @@
+ use super::*;
++use codex_features::MultiAgentV2MessageDelivery;
+ use codex_tools::JsonSchemaPrimitiveType;
+ use codex_tools::JsonSchemaType;
+ use pretty_assertions::assert_eq;
+@@ -74,6 +75,28 @@ fn spawn_agent_tool_v2_requires_task_name() {
+     );
+ }
+ 
++#[test]
++fn plaintext_delivery_omits_encrypted_schema_marker_for_all_v2_messages() {
++    let mut options = SpawnAgentToolOptions::default();
++    options.message_delivery = MultiAgentV2MessageDelivery::Plaintext;
++    let ToolSpec::Function(spawn) = create_spawn_agent_tool_v2(options, None) else {
++        panic!("spawn_agent should be a function tool");
++    };
++    let spawn_message = spawn.parameters.properties.unwrap()["message"].encrypted;
++    assert_eq!(spawn_message, None);
++
++    for tool in [
++        create_send_message_tool(MultiAgentV2MessageDelivery::Plaintext),
++        create_followup_task_tool(MultiAgentV2MessageDelivery::Plaintext),
++    ] {
++        let ToolSpec::Function(tool) = tool else {
++            panic!("message tools should be function tools");
++        };
++        let message = tool.parameters.properties.unwrap()["message"].encrypted;
++        assert_eq!(message, None);
++    }
++}
++
+ #[test]
+ fn spawn_agent_catalog_description_preserves_generated_context() {
+     let options = SpawnAgentToolOptions {
+@@ -249,7 +272,7 @@ fn send_message_tool_requires_message_and_has_no_output_schema() {
+         parameters,
+         output_schema,
+         ..
+-    }) = create_send_message_tool()
++    }) = create_send_message_tool(MultiAgentV2MessageDelivery::Encrypted)
+     else {
+         panic!("send_message should be a function tool");
+     };
+@@ -292,7 +315,7 @@ fn followup_task_tool_requires_message_and_has_no_output_schema() {
+         parameters,
+         output_schema,
+         ..
+-    }) = create_followup_task_tool()
++    }) = create_followup_task_tool(MultiAgentV2MessageDelivery::Encrypted)
+     else {
+         panic!("followup_task should be a function tool");
+     };
+diff --git a/codex-rs/core/src/tools/handlers/multi_agents_tests.rs b/codex-rs/core/src/tools/handlers/multi_agents_tests.rs
+index ebf6ac9..676ec72 100644
+--- a/codex-rs/core/src/tools/handlers/multi_agents_tests.rs
++++ b/codex-rs/core/src/tools/handlers/multi_agents_tests.rs
+@@ -1212,7 +1212,7 @@ async fn multi_agent_v2_spawn_returns_path_and_send_message_accepts_relative_pat
+         json!(r#"<agent name="/root/test_process" />"#),
+     );
+ 
+-    SendMessageHandlerV2
++    SendMessageHandlerV2::default()
+         .handle(invocation(
+             session.clone(),
+             turn.clone(),
+@@ -1366,7 +1366,7 @@ async fn multi_agent_v2_send_message_accepts_root_target_from_child() {
+         agent_role: None,
+     });
+ 
+-    SendMessageHandlerV2
++    SendMessageHandlerV2::default()
+         .handle(invocation(
+             Arc::new(session),
+             Arc::new(turn),
+@@ -1440,7 +1440,7 @@ async fn multi_agent_v2_followup_task_rejects_root_target_from_child() {
+         agent_role: None,
+     });
+ 
+-    let Err(err) = FollowupTaskHandlerV2
++    let Err(err) = FollowupTaskHandlerV2::default()
+         .handle(invocation(
+             Arc::new(session),
+             Arc::new(turn),
+@@ -1820,7 +1820,7 @@ async fn multi_agent_v2_send_message_rejects_legacy_items_field() {
+         })),
+     );
+ 
+-    let Err(err) = SendMessageHandlerV2.handle(invocation).await else {
++    let Err(err) = SendMessageHandlerV2::default().handle(invocation).await else {
+         panic!("legacy items field should be rejected in v2");
+     };
+     let FunctionCallError::RespondToModel(message) = err else {
+@@ -1875,7 +1875,7 @@ async fn multi_agent_v2_send_message_rejects_interrupt_parameter() {
+         })),
+     );
+ 
+-    let Err(err) = SendMessageHandlerV2.handle(invocation).await else {
++    let Err(err) = SendMessageHandlerV2::default().handle(invocation).await else {
+         panic!("send_message interrupt parameter should be rejected");
+     };
+     let FunctionCallError::RespondToModel(message) = err else {
+@@ -1964,7 +1964,7 @@ async fn multi_agent_v2_followup_task_completion_notifies_parent_on_every_turn()
+         )
+         .await;
+ 
+-    FollowupTaskHandlerV2
++    FollowupTaskHandlerV2::default()
+         .handle(invocation(
+             session,
+             turn,
+@@ -2105,7 +2105,7 @@ async fn multi_agent_v2_followup_task_rejects_legacy_items_field() {
+         })),
+     );
+ 
+-    let Err(err) = FollowupTaskHandlerV2.handle(invocation).await else {
++    let Err(err) = FollowupTaskHandlerV2::default().handle(invocation).await else {
+         panic!("legacy items field should be rejected in v2");
+     };
+     let FunctionCallError::RespondToModel(message) = err else {
+diff --git a/codex-rs/core/src/tools/handlers/multi_agents_v2.rs b/codex-rs/core/src/tools/handlers/multi_agents_v2.rs
+index 09c8c90..005d282 100644
+--- a/codex-rs/core/src/tools/handlers/multi_agents_v2.rs
++++ b/codex-rs/core/src/tools/handlers/multi_agents_v2.rs
+@@ -13,6 +13,7 @@ use crate::tools::handlers::parse_arguments;
+ use crate::tools::registry::CoreToolRuntime;
+ use crate::tools::registry::ToolExecutor;
+ use codex_code_mode::CodeModeToolResult;
++use codex_features::MultiAgentV2MessageDelivery;
+ use codex_protocol::items::CollabAgentTool;
+ use codex_protocol::items::CollabAgentToolCallItem;
+ use codex_protocol::items::CollabAgentToolCallStatus;
+@@ -54,14 +55,47 @@ pub(crate) async fn emit_sub_agent_activity(
+ fn agent_message_from_tool(
+     message: String,
+     source: &crate::tools::context::ToolCallSource,
++    delivery: MultiAgentV2MessageDelivery,
+ ) -> AgentMessage {
+-    if matches!(
+-        source,
+-        crate::tools::context::ToolCallSource::DirectPlaintextMessage
+-            | crate::tools::context::ToolCallSource::CodeMode { .. }
+-    ) {
++    if delivery == MultiAgentV2MessageDelivery::Plaintext
++        || matches!(
++            source,
++            crate::tools::context::ToolCallSource::DirectPlaintextMessage
++                | crate::tools::context::ToolCallSource::CodeMode { .. }
++        )
++    {
+         AgentMessage::Plaintext(message)
+     } else {
+         AgentMessage::Encrypted(message)
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::agent_message_from_tool;
++    use crate::agent::types::AgentMessage;
++    use crate::tools::context::ToolCallSource;
++    use codex_features::MultiAgentV2MessageDelivery;
++
++    #[test]
++    fn plaintext_mode_delivers_readable_message_as_plaintext() {
++        let message = agent_message_from_tool(
++            "inspect child task".to_string(),
++            &ToolCallSource::Direct,
++            MultiAgentV2MessageDelivery::Plaintext,
++        );
++
++        assert!(matches!(message, AgentMessage::Plaintext(text) if text == "inspect child task"));
++    }
++
++    #[test]
++    fn encrypted_mode_keeps_direct_tool_message_encrypted() {
++        let message = agent_message_from_tool(
++            "opaque payload".to_string(),
++            &ToolCallSource::Direct,
++            MultiAgentV2MessageDelivery::Encrypted,
++        );
++
++        assert!(matches!(message, AgentMessage::Encrypted(text) if text == "opaque payload"));
++    }
++}
+diff --git a/codex-rs/core/src/tools/handlers/multi_agents_v2/followup_task.rs b/codex-rs/core/src/tools/handlers/multi_agents_v2/followup_task.rs
+index 5761e54..a662ac5 100644
+--- a/codex-rs/core/src/tools/handlers/multi_agents_v2/followup_task.rs
++++ b/codex-rs/core/src/tools/handlers/multi_agents_v2/followup_task.rs
+@@ -4,9 +4,19 @@ use super::message_tool::handle_message_string_tool;
+ use super::*;
+ use crate::agent::types::MessageDeliveryMode;
+ use crate::tools::handlers::multi_agents_spec::create_followup_task_tool;
++use codex_features::MultiAgentV2MessageDelivery;
+ use codex_tools::ToolSpec;
+ 
+-pub(crate) struct Handler;
++#[derive(Default)]
++pub(crate) struct Handler {
++    message_delivery: MultiAgentV2MessageDelivery,
++}
++
++impl Handler {
++    pub(crate) fn new(message_delivery: MultiAgentV2MessageDelivery) -> Self {
++        Self { message_delivery }
++    }
++}
+ 
+ impl ToolExecutor<ToolInvocation> for Handler {
+     fn tool_name(&self) -> ToolName {
+@@ -14,7 +24,7 @@ impl ToolExecutor<ToolInvocation> for Handler {
+     }
+ 
+     fn spec(&self) -> ToolSpec {
+-        create_followup_task_tool()
++        create_followup_task_tool(self.message_delivery)
+     }
+ 
+     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
+diff --git a/codex-rs/core/src/tools/handlers/multi_agents_v2/message_tool.rs b/codex-rs/core/src/tools/handlers/multi_agents_v2/message_tool.rs
+index 3e1a3f5..cf769a5 100644
+--- a/codex-rs/core/src/tools/handlers/multi_agents_v2/message_tool.rs
++++ b/codex-rs/core/src/tools/handlers/multi_agents_v2/message_tool.rs
+@@ -66,7 +66,11 @@ pub(super) async fn handle_message_string_tool(
+             target: AgentTarget::Id(receiver_thread_id),
+             resume_config,
+             input: AgentInput::Message {
+-                message: agent_message_from_tool(message, &source),
++                message: agent_message_from_tool(
++                    message,
++                    &source,
++                    turn.config.multi_agent_v2.message_delivery,
++                ),
+                 mode,
+                 source_tool_call_id: session
+                     .services
+diff --git a/codex-rs/core/src/tools/handlers/multi_agents_v2/send_message.rs b/codex-rs/core/src/tools/handlers/multi_agents_v2/send_message.rs
+index f916cb4..ba6c49a 100644
+--- a/codex-rs/core/src/tools/handlers/multi_agents_v2/send_message.rs
++++ b/codex-rs/core/src/tools/handlers/multi_agents_v2/send_message.rs
+@@ -4,9 +4,19 @@ use super::message_tool::handle_message_string_tool;
+ use super::*;
+ use crate::agent::types::MessageDeliveryMode;
+ use crate::tools::handlers::multi_agents_spec::create_send_message_tool;
++use codex_features::MultiAgentV2MessageDelivery;
+ use codex_tools::ToolSpec;
+ 
+-pub(crate) struct Handler;
++#[derive(Default)]
++pub(crate) struct Handler {
++    message_delivery: MultiAgentV2MessageDelivery,
++}
++
++impl Handler {
++    pub(crate) fn new(message_delivery: MultiAgentV2MessageDelivery) -> Self {
++        Self { message_delivery }
++    }
++}
+ 
+ impl ToolExecutor<ToolInvocation> for Handler {
+     fn tool_name(&self) -> ToolName {
+@@ -14,7 +24,7 @@ impl ToolExecutor<ToolInvocation> for Handler {
+     }
+ 
+     fn spec(&self) -> ToolSpec {
+-        create_send_message_tool()
++        create_send_message_tool(self.message_delivery)
+     }
+ 
+     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
+diff --git a/codex-rs/core/src/tools/handlers/multi_agents_v2/spawn.rs b/codex-rs/core/src/tools/handlers/multi_agents_v2/spawn.rs
+index 9bdfecf..634cb20 100644
+--- a/codex-rs/core/src/tools/handlers/multi_agents_v2/spawn.rs
++++ b/codex-rs/core/src/tools/handlers/multi_agents_v2/spawn.rs
+@@ -124,7 +124,11 @@ async fn handle_spawn_agent(
+         &call_id,
+         ThreadSpawnRequest {
+             task_name: args.task_name,
+-            message: agent_message_from_tool(message, &source),
++            message: agent_message_from_tool(
++                message,
++                &source,
++                turn.config.multi_agent_v2.message_delivery,
++            ),
+             fork_mode: fork_mode.clone(),
+             agent_type: args.agent_type.clone(),
+             model: args.model,
+diff --git a/codex-rs/core/src/tools/multi_agent_tool.rs b/codex-rs/core/src/tools/multi_agent_tool.rs
+index 8048dab..e515d21 100644
+--- a/codex-rs/core/src/tools/multi_agent_tool.rs
++++ b/codex-rs/core/src/tools/multi_agent_tool.rs
+@@ -46,16 +46,20 @@ pub(super) fn multi_agent_v2_handler(
+                     }
+                 }
+             }
+-            // Argument transport requires these markers even without server encryption config.
++            // Keep transport annotations from the bundled schema authoritative. In particular,
++            // an opt-in plaintext mode must not be re-encrypted by a catalog override.
+             for (name, schema) in *properties {
+-                if schema.encrypted == Some(true) {
+-                    let property = parameters
+-                        .properties
+-                        .as_mut()
+-                        .and_then(|properties| properties.get_mut(&name))
+-                        .ok_or("schema omits an encrypted parameter")?;
+-                    property.encrypted = Some(true);
+-                }
++                let Some(property) = parameters
++                    .properties
++                    .as_mut()
++                    .and_then(|properties| properties.get_mut(&name))
++                else {
++                    if schema.encrypted == Some(true) {
++                        return Err("schema omits an encrypted parameter");
++                    }
++                    continue;
++                };
++                property.encrypted = schema.encrypted;
+             }
+         }
+         Ok(parameters)
+diff --git a/codex-rs/core/src/tools/spec_plan.rs b/codex-rs/core/src/tools/spec_plan.rs
+index ff3214c..7294e2b 100644
+--- a/codex-rs/core/src/tools/spec_plan.rs
++++ b/codex-rs/core/src/tools/spec_plan.rs
+@@ -1456,6 +1456,7 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
+                             available_models: turn_context.available_models.clone(),
+                             expose_service_tier,
+                             multi_agent_version: turn_context.multi_agent_version,
++                            message_delivery: turn_context.config.multi_agent_v2.message_delivery,
+                             model_catalog_in_context: turn_context
+                                 .config
+                                 .features
+@@ -1487,7 +1488,9 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
+             if !turn_context.config.multi_agent_v2.disable_direct_message {
+                 registry.register_trusted_with_native_review(
+                     multi_agent_v2_handler(
+-                        SendMessageHandlerV2,
++                        SendMessageHandlerV2::new(
++                            turn_context.config.multi_agent_v2.message_delivery,
++                        ),
+                         tool_namespace,
+                         model_messages.multi_agent_tool_description_override("send_message"),
+                         model_messages.multi_agent_tool_parameters_override("send_message"),
+@@ -1497,7 +1500,9 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
+                 );
+                 registry.register_trusted_with_native_review(
+                     multi_agent_v2_handler(
+-                        FollowupTaskHandlerV2,
++                        FollowupTaskHandlerV2::new(
++                            turn_context.config.multi_agent_v2.message_delivery,
++                        ),
+                         tool_namespace,
+                         model_messages.multi_agent_tool_description_override("followup_task"),
+                         model_messages.multi_agent_tool_parameters_override("followup_task"),
+@@ -1548,6 +1553,7 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
+                 SpawnAgentHandler::new(SpawnAgentToolOptions {
+                     available_models: turn_context.available_models.clone(),
+                     multi_agent_version: turn_context.multi_agent_version,
++                    message_delivery: codex_features::MultiAgentV2MessageDelivery::Encrypted,
+                     model_catalog_in_context: turn_context
+                         .config
+                         .features
+diff --git a/codex-rs/core/src/tools/spec_plan_tests.rs b/codex-rs/core/src/tools/spec_plan_tests.rs
+index 3900fd2..ace590e 100644
+--- a/codex-rs/core/src/tools/spec_plan_tests.rs
++++ b/codex-rs/core/src/tools/spec_plan_tests.rs
+@@ -2879,7 +2879,7 @@ async fn multi_agent_feature_selects_one_agent_tool_family() {
+ }
+ 
+ #[tokio::test]
+-async fn multi_agent_v2_message_schemas_are_encrypted() {
++async fn multi_agent_v2_message_schemas_follow_delivery_config() {
+     let plan = probe(|turn| {
+         set_feature(turn, Feature::MultiAgentV2, /*enabled*/ true);
+     })
+@@ -2908,6 +2908,40 @@ async fn multi_agent_v2_message_schemas_are_encrypted() {
+             Some(true)
+         );
+     }
++
++    let plaintext_plan = probe(|turn| {
++        set_feature(turn, Feature::MultiAgentV2, /*enabled*/ true);
++        update_config(turn, |config| {
++            config.multi_agent_v2.message_delivery =
++                codex_features::MultiAgentV2MessageDelivery::Plaintext;
++        });
++    })
++    .await;
++    let ToolSpec::Namespace(namespace) = plaintext_plan.visible_spec(MULTI_AGENT_V2_NAMESPACE)
++    else {
++        panic!("expected {MULTI_AGENT_V2_NAMESPACE} namespace");
++    };
++    for tool_name in ["spawn_agent", "send_message", "followup_task"] {
++        let Some(ResponsesApiNamespaceTool::Function(tool)) = namespace.tools.iter().find(|tool| {
++            matches!(
++                tool,
++                ResponsesApiNamespaceTool::Function(tool) if tool.name == tool_name
++            )
++        }) else {
++            panic!("expected {tool_name} in {MULTI_AGENT_V2_NAMESPACE} namespace");
++        };
++        let properties = tool
++            .parameters
++            .properties
++            .as_ref()
++            .expect("tool should use object params");
++        assert_eq!(
++            properties
++                .get("message")
++                .and_then(|schema| schema.encrypted),
++            None
++        );
++    }
+ }
+ 
+ #[tokio::test]
+diff --git a/codex-rs/features/src/feature_configs.rs b/codex-rs/features/src/feature_configs.rs
+index ca84746..39c7aee 100644
+--- a/codex-rs/features/src/feature_configs.rs
++++ b/codex-rs/features/src/feature_configs.rs
+@@ -450,6 +450,21 @@ pub struct MultiAgentV2ConfigToml {
+     pub message_board_remote: Option<RemoteMessageBoardConfigToml>,
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub non_code_mode_only: Option<bool>,
++    /// Delivery mode for V2 inter-agent messages. Plaintext is intended only for
++    /// debugging and may expose task content in session logs and to the provider.
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub message_delivery: Option<MultiAgentV2MessageDelivery>,
++}
++
++/// Controls whether V2 inter-agent messages use the provider's encrypted-content path.
++#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq, JsonSchema)]
++#[serde(rename_all = "snake_case")]
++pub enum MultiAgentV2MessageDelivery {
++    /// Keep messages on the encrypted-content path (the default).
++    #[default]
++    Encrypted,
++    /// Send readable messages for local debugging; session logs may contain task content.
++    Plaintext,
+ }
+ 
+ impl FeatureConfig for MultiAgentV2ConfigToml {
+diff --git a/codex-rs/features/src/lib.rs b/codex-rs/features/src/lib.rs
+index 1cc5025..d644253 100644
+--- a/codex-rs/features/src/lib.rs
++++ b/codex-rs/features/src/lib.rs
+@@ -33,6 +33,7 @@ pub use feature_configs::GuardianV3ConfigToml;
+ pub use feature_configs::GuardianV3HousekeeperConfigToml;
+ pub use feature_configs::GuardianV3ReviewerConfigToml;
+ pub use feature_configs::MultiAgentV2ConfigToml;
++pub use feature_configs::MultiAgentV2MessageDelivery;
+ pub use feature_configs::NetworkProxyConfigToml;
+ pub use feature_configs::NetworkProxyDomainPermissionToml;
+ pub use feature_configs::NetworkProxyModeToml;
+diff --git a/codex-rs/features/src/tests.rs b/codex-rs/features/src/tests.rs
+index 334cba5..9caed44 100644
+--- a/codex-rs/features/src/tests.rs
++++ b/codex-rs/features/src/tests.rs
+@@ -906,6 +906,7 @@ hide_spawn_agent_metadata = true
+ expose_spawn_agent_model_overrides = true
+ expose_spawn_agent_service_tier = true
+ wait_agent_enabled = false
++message_delivery = "plaintext"
+ disable_native_tools = true
+ disable_direct_message = true
+ message_board_in_memory = true
+@@ -938,6 +939,7 @@ non_code_mode_only = true
+             expose_spawn_agent_model_overrides: Some(true),
+             expose_spawn_agent_service_tier: Some(true),
+             wait_agent_enabled: Some(false),
++            message_delivery: Some(crate::MultiAgentV2MessageDelivery::Plaintext),
+             interrupt_at_item_boundary: None,
+             disable_native_tools: Some(true),
+             disable_direct_message: Some(true),
