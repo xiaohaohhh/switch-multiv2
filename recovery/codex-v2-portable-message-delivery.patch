@@ -1,5 +1,5 @@
 diff --git a/codex-rs/core/src/agent/control/api.rs b/codex-rs/core/src/agent/control/api.rs
-index 0426ca3..a36c20b 100644
+index 0426ca39..a36c20b3 100644
 --- a/codex-rs/core/src/agent/control/api.rs
 +++ b/codex-rs/core/src/agent/control/api.rs
 @@ -88,7 +88,12 @@ impl AgentControl for LocalAgentControl {
@@ -37,7 +37,7 @@ index 0426ca3..a36c20b 100644
                          MessageDeliveryMode::QueueOnly => {
                              start_options.parent_turn_id = None;
 diff --git a/codex-rs/core/src/agent/control/delivery.rs b/codex-rs/core/src/agent/control/delivery.rs
-index 0cc53ae..e52981b 100644
+index 0cc53aea..e52981b4 100644
 --- a/codex-rs/core/src/agent/control/delivery.rs
 +++ b/codex-rs/core/src/agent/control/delivery.rs
 @@ -5,6 +5,7 @@ use crate::agent::types::MessageDeliveryMode;
@@ -81,7 +81,7 @@ index 0cc53ae..e52981b 100644
          }
      }
 diff --git a/codex-rs/core/src/config/mod.rs b/codex-rs/core/src/config/mod.rs
-index eb949b8..479d96d 100644
+index eb949b8a..479d96d5 100644
 --- a/codex-rs/core/src/config/mod.rs
 +++ b/codex-rs/core/src/config/mod.rs
 @@ -74,6 +74,7 @@ use codex_features::FeatureOverrides;
@@ -130,7 +130,7 @@ index eb949b8..479d96d 100644
  }
  
 diff --git a/codex-rs/core/src/tools/handlers/multi_agents_spec.rs b/codex-rs/core/src/tools/handlers/multi_agents_spec.rs
-index edc9467..95a0c3b 100644
+index edc9467b..95a0c3b4 100644
 --- a/codex-rs/core/src/tools/handlers/multi_agents_spec.rs
 +++ b/codex-rs/core/src/tools/handlers/multi_agents_spec.rs
 @@ -1,5 +1,6 @@
@@ -276,7 +276,7 @@ index edc9467..95a0c3b 100644
          (
              "agent_type".to_string(),
 diff --git a/codex-rs/core/src/tools/handlers/multi_agents_spec_tests.rs b/codex-rs/core/src/tools/handlers/multi_agents_spec_tests.rs
-index d74729e..39dee3d 100644
+index d74729ef..39dee3d9 100644
 --- a/codex-rs/core/src/tools/handlers/multi_agents_spec_tests.rs
 +++ b/codex-rs/core/src/tools/handlers/multi_agents_spec_tests.rs
 @@ -245,7 +245,7 @@ fn send_message_tool_requires_message_and_has_no_output_schema() {
@@ -355,7 +355,7 @@ index d74729e..39dee3d 100644
 +    }
 +}
 diff --git a/codex-rs/core/src/tools/handlers/multi_agents_tests.rs b/codex-rs/core/src/tools/handlers/multi_agents_tests.rs
-index d5a8dcc..7f48dd4 100644
+index d5a8dcc9..7f48dd4f 100644
 --- a/codex-rs/core/src/tools/handlers/multi_agents_tests.rs
 +++ b/codex-rs/core/src/tools/handlers/multi_agents_tests.rs
 @@ -1193,7 +1193,7 @@ async fn multi_agent_v2_spawn_returns_path_and_send_message_accepts_relative_pat
@@ -422,7 +422,7 @@ index d5a8dcc..7f48dd4 100644
      };
      let FunctionCallError::RespondToModel(message) = err else {
 diff --git a/codex-rs/core/src/tools/handlers/multi_agents_v2/followup_task.rs b/codex-rs/core/src/tools/handlers/multi_agents_v2/followup_task.rs
-index fa12970..4c1b1bf 100644
+index fa129704..4c1b1bf7 100644
 --- a/codex-rs/core/src/tools/handlers/multi_agents_v2/followup_task.rs
 +++ b/codex-rs/core/src/tools/handlers/multi_agents_v2/followup_task.rs
 @@ -6,7 +6,15 @@ use crate::agent::types::MessageDeliveryMode;
@@ -452,7 +452,7 @@ index fa12970..4c1b1bf 100644
  
      fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>
 diff --git a/codex-rs/core/src/tools/handlers/multi_agents_v2/send_message.rs b/codex-rs/core/src/tools/handlers/multi_agents_v2/send_message.rs
-index 7713f01..39938cd 100644
+index 7713f011..39938cd5 100644
 --- a/codex-rs/core/src/tools/handlers/multi_agents_v2/send_message.rs
 +++ b/codex-rs/core/src/tools/handlers/multi_agents_v2/send_message.rs
 @@ -6,7 +6,15 @@ use crate::agent::types::MessageDeliveryMode;
@@ -482,7 +482,7 @@ index 7713f01..39938cd 100644
  
      fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>
 diff --git a/codex-rs/core/src/tools/parallel.rs b/codex-rs/core/src/tools/parallel.rs
-index ffb17eb..0392e21 100644
+index ffb17eb8..0392e21e 100644
 --- a/codex-rs/core/src/tools/parallel.rs
 +++ b/codex-rs/core/src/tools/parallel.rs
 @@ -110,7 +110,13 @@ impl ToolCallRuntime {
@@ -501,7 +501,7 @@ index ffb17eb..0392e21 100644
          let recorded_call = recorder.prepare_direct_call(&call, &source, &self.step_context);
          let step_context = Arc::clone(&self.step_context);
 diff --git a/codex-rs/core/src/tools/router.rs b/codex-rs/core/src/tools/router.rs
-index 36fbfe4..546b6c7 100644
+index 36fbfe44..546b6c7c 100644
 --- a/codex-rs/core/src/tools/router.rs
 +++ b/codex-rs/core/src/tools/router.rs
 @@ -17,6 +17,7 @@ use crate::tools::registry::ToolExposure;
@@ -550,7 +550,7 @@ index 36fbfe4..546b6c7 100644
          } else {
              ToolCallSource::Direct
 diff --git a/codex-rs/core/src/tools/router_tests.rs b/codex-rs/core/src/tools/router_tests.rs
-index 498fe97..1b50c07 100644
+index 498fe970..1b50c07f 100644
 --- a/codex-rs/core/src/tools/router_tests.rs
 +++ b/codex-rs/core/src/tools/router_tests.rs
 @@ -25,6 +25,7 @@ use codex_protocol::dynamic_tools::DynamicToolNamespaceSpec;
@@ -650,7 +650,7 @@ index 498fe97..1b50c07 100644
          ToolPayload::Function { arguments } => {
              assert_eq!(arguments, "{}");
 diff --git a/codex-rs/core/src/tools/spec_plan.rs b/codex-rs/core/src/tools/spec_plan.rs
-index 2602fcb..1563803 100644
+index 2602fcb9..1563803e 100644
 --- a/codex-rs/core/src/tools/spec_plan.rs
 +++ b/codex-rs/core/src/tools/spec_plan.rs
 @@ -1466,6 +1466,7 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
@@ -696,7 +696,7 @@ index 2602fcb..1563803 100644
                  exposure,
              );
 diff --git a/codex-rs/features/src/feature_configs.rs b/codex-rs/features/src/feature_configs.rs
-index 1995ea9..f207d9d 100644
+index 1995ea99..f207d9d6 100644
 --- a/codex-rs/features/src/feature_configs.rs
 +++ b/codex-rs/features/src/feature_configs.rs
 @@ -298,6 +298,23 @@ impl FeatureConfig for GuardianV3ConfigToml {
@@ -737,7 +737,7 @@ index 1995ea9..f207d9d 100644
  
  impl FeatureConfig for MultiAgentV2ConfigToml {
 diff --git a/codex-rs/features/src/lib.rs b/codex-rs/features/src/lib.rs
-index 129b096..6da2037 100644
+index 129b0966..6da20377 100644
 --- a/codex-rs/features/src/lib.rs
 +++ b/codex-rs/features/src/lib.rs
 @@ -29,6 +29,7 @@ pub use feature_configs::GuardianV2ReviewScopeConfigToml;
@@ -748,8 +748,20 @@ index 129b096..6da2037 100644
  pub use feature_configs::MultiAgentV2ConfigToml;
  pub use feature_configs::NetworkProxyConfigToml;
  pub use feature_configs::NetworkProxyDomainPermissionToml;
+diff --git a/codex-rs/features/src/tests.rs b/codex-rs/features/src/tests.rs
+index c791fb46..0199d4c0 100644
+--- a/codex-rs/features/src/tests.rs
++++ b/codex-rs/features/src/tests.rs
+@@ -856,6 +856,7 @@ non_code_mode_only = true
+             message_board_in_memory: Some(true),
+             message_board_remote: None,
+             non_code_mode_only: Some(true),
++            message_delivery: None,
+         }))
+     );
+ }
 diff --git a/codex-rs/protocol/src/protocol.rs b/codex-rs/protocol/src/protocol.rs
-index 8c419c5..edfdc33 100644
+index 8c419c53..edfdc337 100644
 --- a/codex-rs/protocol/src/protocol.rs
 +++ b/codex-rs/protocol/src/protocol.rs
 @@ -973,6 +973,19 @@ pub struct InterAgentCommunication {
@@ -923,7 +935,3 @@ index 8c419c5..edfdc33 100644
          };
          communication.set_turn_id_if_missing("turn-1");
          let mut serialized_communication = communication.clone();
-```
-
-</details>
-
