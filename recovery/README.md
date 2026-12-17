@@ -121,3 +121,9 @@ records the official executable's SHA-256 and the installer verifies that exact
 file before switching launchers.
 `recovery/Test-Installer.ps1 -OfficialExe <path>` exercises the launcher
 lifecycle against an isolated copy of the verified official executable.
+
+`recovery/Test-Recovery.ps1` is the repository-level verification entry point.
+It runs the installer lifecycle, extension tests, and gateway tests when the
+matching clean checkout is available. Use `-SkipRust` when the Rust dependency
+cache is unavailable; the script still reports the installer and JavaScript
+checks.
