@@ -19,6 +19,12 @@ if ($LASTEXITCODE -ne 0) {
     throw 'Extension protocol tests failed.'
 }
 
+& (Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe') -NoLogo -NoProfile `
+    -File (Join-Path $PSScriptRoot 'Test-PortableMessageContract.ps1')
+if ($LASTEXITCODE -ne 0) {
+    throw 'Portable message wire contract failed.'
+}
+
 if (-not $SkipRust) {
     cargo test --locked -p codex-plus-core --lib protocol_proxy:: `
         --manifest-path (Join-Path $upstream 'Cargo.toml')

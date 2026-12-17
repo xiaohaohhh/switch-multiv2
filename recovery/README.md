@@ -126,4 +126,6 @@ lifecycle against an isolated copy of the verified official executable.
 It runs the installer lifecycle, extension tests, and gateway tests when the
 matching clean checkout is available. Use `-SkipRust` when the Rust dependency
 cache is unavailable; the script still reports the installer and JavaScript
-checks.
+checks. It also runs `Test-PortableMessageContract.ps1`, which verifies the
+plaintext user-message shape, encrypted fail-closed behavior, and legacy default
+shape without requiring provider credentials.
