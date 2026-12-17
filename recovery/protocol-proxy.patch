@@ -1,5 +1,50 @@
+diff --git a/crates/codex-plus-core/src/gateway/mod.rs b/crates/codex-plus-core/src/gateway/mod.rs
+index 6f2b939..cdcfe0d 100644
+--- a/crates/codex-plus-core/src/gateway/mod.rs
++++ b/crates/codex-plus-core/src/gateway/mod.rs
+@@ -65,7 +65,7 @@ pub mod server;
+ pub mod sessions;
+ pub mod speed;
+ pub mod store;
+-mod subagent_models;
++pub(crate) mod subagent_models;
+ pub mod subscriptions;
+ pub mod usage;
+ 
+diff --git a/crates/codex-plus-core/src/gateway/subagent_models.rs b/crates/codex-plus-core/src/gateway/subagent_models.rs
+index 075cab5..5a51184 100644
+--- a/crates/codex-plus-core/src/gateway/subagent_models.rs
++++ b/crates/codex-plus-core/src/gateway/subagent_models.rs
+@@ -219,6 +219,27 @@ struct PersistedNativeSpawn {
+     parent: String,
+ }
+ 
++/// Recovery never falls back to a session id, since a child can share its parent's session.
++pub(crate) fn recovery_thread_id(headers: ProxySessionHeaders<'_>) -> Option<&str> {
++    let thread = headers.thread_id?;
++    if thread.len() != 36 {
++        return None;
++    }
++    let thread_uuid = uuid::Uuid::parse_str(thread).ok()?;
++    let identity = Identity::read(headers).ok()?;
++    let has_subagent_header = headers.client_identity.iter().any(|(name, _)| {
++        name.eq_ignore_ascii_case("x-openai-subagent")
++            || name.eq_ignore_ascii_case("x-codex-parent-thread-id")
++    });
++    if identity.child || has_subagent_header {
++        let parent = uuid::Uuid::parse_str(&identity.parent).ok()?;
++        if thread_uuid == parent {
++            return None;
++        }
++    }
++    Some(thread)
++}
++
+ fn persisted_native_spawn(
+     sqlite_home: &Path,
+     thread: &str,
 diff --git a/crates/codex-plus-core/src/protocol_proxy.rs b/crates/codex-plus-core/src/protocol_proxy.rs
-index 0da967d..2186914 100644
+index 0da967d..7870d4f 100644
 --- a/crates/codex-plus-core/src/protocol_proxy.rs
 +++ b/crates/codex-plus-core/src/protocol_proxy.rs
 @@ -17,6 +17,9 @@ use crate::settings::{RelayProtocol, SettingsStore};
@@ -12,7 +57,7 @@ index 0da967d..2186914 100644
  
  pub const DEFAULT_PROTOCOL_PROXY_PORT: u16 = 57321;
  
-@@ -4447,6 +4450,196 @@ pub async fn open_responses_proxy_request_for_relay(
+@@ -4447,6 +4450,315 @@ pub async fn open_responses_proxy_request_for_relay(
  /// 拓展的失败重试（gateway.error）最多让同一个请求重发几次。
  const EXTENSION_RETRY_LIMIT: usize = 3;
  
@@ -124,12 +169,16 @@ index 0da967d..2186914 100644
 +    const COMPLETE: &str = "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n";
 +
 +    async fn send(server: &MockServer, thread: &str) -> UpstreamProxyResponse {
++        send_fixture(&server.uri(), thread, None).await
++    }
++
++    async fn send_fixture(relay_url: &str, thread: &str, parent: Option<&str>) -> UpstreamProxyResponse {
 +        let forced = ForcedRelay {
 +            relay: crate::settings::RelayProfile {
 +                id: "opaque-fixture".to_string(),
 +                protocol: RelayProtocol::Responses,
 +                relay_mode: crate::settings::RelayMode::PureApi,
-+                base_url: format!("{}/v1", server.uri()),
++                base_url: format!("{relay_url}/v1"),
 +                api_key: "fixture-only".to_string(),
 +                ..Default::default()
 +            },
@@ -145,15 +194,130 @@ index 0da967d..2186914 100644
 +                {"type":"message", "role":"user", "content":[{"type":"input_text", "text":"fixture"}]}
 +            ]
 +        });
++        let child_headers: Vec<_> = parent.into_iter().map(|parent| {
++            ("x-codex-parent-thread-id".to_owned(), parent.to_owned())
++        }).collect();
 +        open_responses_proxy_request_for_relay(
 +            &body.to_string(),
 +            crate::settings::BackendSettings::default(),
 +            forced,
 +            None,
 +            "/v1/responses",
-+            ProxySessionHeaders { thread_id: Some(thread), ..Default::default() },
++            ProxySessionHeaders {
++                thread_id: Some(thread),
++                client_identity: &child_headers,
++                ..Default::default()
++            },
 +            None,
 +        ).await.unwrap()
++    }
++
++    #[test]
++    fn portable_recovery_rejects_ambiguous_child_identity() {
++        use crate::gateway::subagent_models::recovery_thread_id;
++
++        const CHILD: &str = "019a0000-0000-7000-8000-000000000001";
++        const PARENT: &str = "019a0000-0000-7000-8000-000000000002";
++        let headers = |parent: &str| [("x-codex-parent-thread-id".to_owned(), parent.to_owned())];
++        for (thread, parent, expected) in [
++            (Some(CHILD), PARENT, Some(CHILD)),
++            (Some(PARENT), PARENT, None),
++            (Some(CHILD), "unknown", None),
++            (None, PARENT, None),
++        ] {
++            assert_eq!(recovery_thread_id(ProxySessionHeaders {
++                thread_id: thread,
++                session_id: Some(PARENT),
++                client_identity: &headers(parent),
++                ..Default::default()
++            }), expected);
++        }
++        let mut conflicting = headers(PARENT).to_vec();
++        conflicting.push(("x-codex-turn-metadata".to_owned(), json!({
++            "thread_id": PARENT,
++            "parent_thread_id": CHILD,
++        }).to_string()));
++        assert_eq!(recovery_thread_id(ProxySessionHeaders {
++            thread_id: Some(CHILD),
++            client_identity: &conflicting,
++            ..Default::default()
++        }), None);
++    }
++
++    #[tokio::test]
++    async fn portable_child_recovery_survives_gateway_restart_without_marking_parent() {
++        const RELAY: &str = "SWITCH_MULTIV2_RESTART_FIXTURE_RELAY";
++        const CHILD: &str = "SWITCH_MULTIV2_RESTART_FIXTURE_CHILD";
++        const PARENT: &str = "SWITCH_MULTIV2_RESTART_FIXTURE_PARENT";
++        const CHECK_PARENT: &str = "SWITCH_MULTIV2_RESTART_FIXTURE_CHECK_PARENT";
++        const TEST: &str = "protocol_proxy::opaque_gateway_tests::portable_child_recovery_survives_gateway_restart_without_marking_parent";
++
++        if let Ok(relay) = std::env::var(RELAY) {
++            let child = std::env::var(CHILD).unwrap();
++            let parent = std::env::var(PARENT).unwrap();
++            assert_eq!(
++                send_fixture(&relay, &child, Some(&parent)).await.read_body().await.unwrap(),
++                COMPLETE.as_bytes()
++            );
++            if std::env::var_os(CHECK_PARENT).is_some() {
++                assert_eq!(
++                    send_fixture(&relay, &parent, None).await.read_body().await.unwrap(),
++                    COMPLETE.as_bytes()
++                );
++            }
++            return;
++        }
++
++        let state = tempfile::tempdir().unwrap();
++        let codex_home = state.path().join("codex-home");
++        std::fs::create_dir(&codex_home).unwrap();
++        let rollout = codex_home.join("rollout.jsonl");
++        let original = b"{\"fixture\":\"unchanged local history\"}\n";
++        std::fs::write(&rollout, original).unwrap();
++        let child = uuid::Uuid::new_v4().to_string();
++        let parent = uuid::Uuid::new_v4().to_string();
++        let parent_for_mock = parent.clone();
++        let server = MockServer::start().await;
++        Mock::given(method("POST")).respond_with(move |request: &Request| {
++            let body: Value = serde_json::from_slice(&request.body).unwrap();
++            let is_parent = request.headers.get("thread-id")
++                .is_some_and(|value| value.as_bytes() == parent_for_mock.as_bytes());
++            if !is_parent && body["input"][0]["encrypted_content"] == "fixture-opaque" {
++                ResponseTemplate::new(200).set_body_raw(FAILURE, "text/event-stream")
++            } else {
++                ResponseTemplate::new(200).set_body_raw(COMPLETE, "text/event-stream")
++            }
++        }).mount(&server).await;
++
++        for restarted in [false, true] {
++            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
++            cmd.args(["--exact", TEST])
++                .env(RELAY, server.uri())
++                .env(CHILD, &child)
++                .env(PARENT, &parent)
++                .env(crate::paths::STATE_DIR_ENV, state.path())
++                .env("CODEX_HOME", &codex_home)
++                .env("CODEX_SQLITE_HOME", &codex_home)
++                .env_remove(CHECK_PARENT);
++            if restarted {
++                cmd.env(CHECK_PARENT, "1");
++            }
++            let output = tokio::task::spawn_blocking(move || cmd.output()).await.unwrap().unwrap();
++            assert!(output.status.success(), "{output:?}");
++            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
++            assert!(portable_mode::is_portable(state.path(), &child).unwrap());
++            assert!(!portable_mode::is_portable(state.path(), &parent).unwrap());
++        }
++        let requests = server.received_requests().await.unwrap();
++        let bodies: Vec<Value> = requests.iter()
++            .map(|request| serde_json::from_slice(&request.body).unwrap())
++            .collect();
++        assert_eq!(bodies.len(), 4);
++        assert_eq!(bodies[0]["input"][0]["encrypted_content"], "fixture-opaque");
++        assert!(bodies[1]["input"][0].get("encrypted_content").is_none());
++        assert_eq!(bodies[2], bodies[1]);
++        assert_eq!(bodies[3]["input"][0]["encrypted_content"], "fixture-opaque");
++        assert_eq!(std::fs::read(rollout).unwrap(), original);
 +    }
 +
 +    #[tokio::test]
@@ -209,7 +373,7 @@ index 0da967d..2186914 100644
  #[allow(clippy::too_many_arguments)]
  async fn open_responses_proxy_request_with_settings_and_user_agent(
      body: &str,
-@@ -4494,9 +4687,39 @@ async fn open_responses_proxy_request_with_extensions(
+@@ -4494,9 +4806,34 @@ async fn open_responses_proxy_request_with_extensions(
          // 拓展拒绝了这一步：不发给模型、也不进失败重试，直接回一个 Codex 能显示原因的错误。
          return extension_rejected_response(&reason);
      }
@@ -225,12 +389,7 @@ index 0da967d..2186914 100644
 +        })
 +        .filter(|_| !is_responses_compact_proxy_path(request_path))
 +        .filter(|_| !request_has_compaction_trigger(&request_json))
-+        .and_then(|_| session_headers.thread_id)
-+        .filter(|_| {
-+            !session_headers.client_identity.iter().any(|(name, _)| {
-+                matches!(name.as_str(), "x-codex-parent-thread-id" | "x-openai-subagent")
-+            })
-+        })
++        .and_then(|_| crate::gateway::subagent_models::recovery_thread_id(session_headers))
 +        .and_then(|thread| {
 +            Some((
 +                thread,
@@ -250,7 +409,7 @@ index 0da967d..2186914 100644
          let mut response = Box::pin(open_responses_proxy_request_once(
              &body,
              settings.clone(),
-@@ -4506,8 +4729,44 @@ async fn open_responses_proxy_request_with_extensions(
+@@ -4506,8 +4843,44 @@ async fn open_responses_proxy_request_with_extensions(
              session_headers,
              live_request_id,
              forced.clone(),
@@ -295,7 +454,7 @@ index 0da967d..2186914 100644
          if response.is_success() || attempt >= EXTENSION_RETRY_LIMIT {
              return Ok(response);
          }
-@@ -4517,7 +4776,13 @@ async fn open_responses_proxy_request_with_extensions(
+@@ -4517,7 +4890,13 @@ async fn open_responses_proxy_request_with_extensions(
                  attempt += 1;
                  if let Some(model) = decision.model {
                      request_json["model"] = json!(model);
@@ -310,7 +469,7 @@ index 0da967d..2186914 100644
                  }
                  tokio::time::sleep(decision.delay).await;
              }
-@@ -4558,6 +4823,7 @@ async fn open_responses_proxy_request_once(
+@@ -4558,6 +4937,7 @@ async fn open_responses_proxy_request_once(
      session_headers: ProxySessionHeaders<'_>,
      live_request_id: Option<&str>,
      forced: Option<ForcedRelay>,
@@ -318,7 +477,7 @@ index 0da967d..2186914 100644
  ) -> anyhow::Result<UpstreamProxyResponse> {
      // 拓展可以用 gateway.replaces 关掉内置的推理折叠、本地压缩、exec 适配，自己在 upstream 段里做。
      set_message_phase_fill(
-@@ -4711,7 +4977,8 @@ async fn open_responses_proxy_request_once(
+@@ -4711,7 +5091,8 @@ async fn open_responses_proxy_request_once(
          .is_some_and(|scope| scope.has_more_candidates);
      // 「请求避震」默认关闭，开着才有状态。拓展用 gateway.replaces 关掉了它：上游错误原样交回，
      // 要不要重发交给拓展的 gateway.error。
@@ -328,7 +487,7 @@ index 0da967d..2186914 100644
          || crate::extension_gateway::builtin_replaced("builtin:auto-retry")
      {
          None
-@@ -4960,16 +5227,21 @@ async fn open_responses_proxy_request_once(
+@@ -4960,16 +5341,21 @@ async fn open_responses_proxy_request_once(
          // 别家签发的加密内容（#2777）：只在发往真实上游时处理（网关那一跳由网关自己处理）；
          // 「严格推理历史」的约定是认证失败不降级，开着时不动。
          // 拓展用 gateway.replaces 关掉 builtin:foreign-reasoning 时同样不动：加密项原样发出，拒收也不重发。
@@ -352,7 +511,7 @@ index 0da967d..2186914 100644
              && let Some(thread_id) = crate::foreign_compaction_handoff::extract_thread_id(
                  session_headers.thread_id,
                  session_headers.session_id,
-@@ -5036,7 +5308,7 @@ async fn open_responses_proxy_request_once(
+@@ -5036,7 +5422,7 @@ async fn open_responses_proxy_request_once(
          foreign_compaction_dropped = compaction_dropped_now || native_compaction_degraded > 0;
          // #2917：这家（供应商 + Key / 账号）的这个模型拒收过推理项的明文 content，提前清空。
          // 拒收重发时请求从头重建，也是靠这里清空。
@@ -361,7 +520,7 @@ index 0da967d..2186914 100644
              let emptied = crate::foreign_reasoning::strip_remembered_reasoning_content(
                  &foreign_scope,
                  &mut upstream_body,
-@@ -5335,15 +5607,16 @@ async fn open_responses_proxy_request_once(
+@@ -5335,15 +5721,16 @@ async fn open_responses_proxy_request_once(
          // 各家拒收的状态码不一，4xx 都看，但只认错误体里的措辞。
          // #2917：上游说推理项的 content 必须为空（别家转换回来的明文思考），清空后对同一候选重发一次。
          // #3533：上游明确拒收外来压缩检查点，从本机可见 rollout 生成文字交接并重试一次。
@@ -381,7 +540,7 @@ index 0da967d..2186914 100644
          if (400..500).contains(&status_code)
              && (foreign_compaction_possible || inspect_foreign_reasoning)
          {
-@@ -5353,7 +5626,7 @@ async fn open_responses_proxy_request_once(
+@@ -5353,7 +5740,7 @@ async fn open_responses_proxy_request_once(
              let inspected = crate::responses_exec_transport::inspect_error_body(
                  upstream,
                  |status, _, body| {
@@ -390,7 +549,7 @@ index 0da967d..2186914 100644
                          && content_rejection_possible
                          && crate::foreign_reasoning::is_reasoning_content_rejection(
                              status, body, sent_body,
-@@ -5928,17 +6201,20 @@ async fn open_responses_proxy_request_once(
+@@ -5928,17 +6315,20 @@ async fn open_responses_proxy_request_once(
          // （ChatGPT 后端、Grok 等先回 200 和 response.created，再发 response.failed / error）。
          // 只要还没提交给 Codex，同样改写请求后对同一候选重发；没开「请求避震」时也为这两类预读，
          // 但只按住生命周期事件，不拖慢推理摘要、正文等内容的转发。
@@ -415,7 +574,7 @@ index 0da967d..2186914 100644
          let mut stream_prefix = Vec::new();
          if is_stream
              && (200..300).contains(&status_code)
-@@ -5946,8 +6222,7 @@ async fn open_responses_proxy_request_once(
+@@ -5946,8 +6336,7 @@ async fn open_responses_proxy_request_once(
              && !is_compaction_request
              && !experimental_local_compaction
              && !exec_adapted
@@ -425,7 +584,7 @@ index 0da967d..2186914 100644
          {
              match read_responses_stream_for_buffering(&mut upstream, live_request_id).await {
                  BufferedResponsesStream::Complete {
-@@ -5969,7 +6244,7 @@ async fn open_responses_proxy_request_once(
+@@ -5969,7 +6358,7 @@ async fn open_responses_proxy_request_once(
                          request_trace.first_output_at_ms = Some(first_output_at_ms);
                      }
                      // 整段缓冲：还没向 Codex 写出任何字节，流内拒收推理明文（#2917）可以清空后重发。
@@ -434,7 +593,7 @@ index 0da967d..2186914 100644
                          && !reasoning_content_retried
                          && let Some((code, message)) = terminal_failure.as_ref()
                          && crate::foreign_reasoning::is_reasoning_content_stream_failure(
-@@ -6114,6 +6389,7 @@ async fn open_responses_proxy_request_once(
+@@ -6114,6 +6503,7 @@ async fn open_responses_proxy_request_once(
              && !experimental_local_compaction
              && !exec_adapted
              && (auto_retry.is_some()
@@ -442,7 +601,7 @@ index 0da967d..2186914 100644
                  || foreign_compaction_stream_watch
                  || foreign_stream_watch
                  || reasoning_content_watch
-@@ -6125,6 +6401,7 @@ async fn open_responses_proxy_request_once(
+@@ -6125,6 +6515,7 @@ async fn open_responses_proxy_request_once(
              let attempt_commit_policy = match auto_retry.as_ref() {
                  Some(retry) if retry.remaining > 0 => commit_policy,
                  Some(_) => commit_policy.without_retry_budget(),

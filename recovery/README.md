@@ -20,6 +20,9 @@ node --test extension/tests/protocol.test.mjs
 The mock relay tests cover HTTP and pre-commit SSE recovery and later use of
 Portable Mode on the same thread. The exhaustion test asserts the original
 stream bytes and that the relay receives the same portable body each time.
+A separate-process fixture verifies that a child retains Portable Mode when
+the gateway process is replaced, while the parent still sends its original
+history and the fixture rollout remains byte-for-byte unchanged.
 
 ## Recovery scope
 
@@ -35,8 +38,10 @@ If the marker cannot be written, the current recovered response is still
 returned. Subsequent requests may need recovery again until the state
 directory becomes writable.
 
-Recovery is intentionally not applied to explicitly identified subagent
-traffic, strict reasoning routes, or standalone compaction requests.
+For identified subagents, recovery requires an explicit thread ID and a
+distinct, valid parent thread ID. Missing or conflicting identities do not
+fall back to a shared session ID. Recovery is not applied to strict reasoning
+routes or standalone compaction requests.
 It cannot silently replay a stream after downstream commit, and does not
 recover arbitrary WebSocket failures or connection drops without a
 structured error. A replay stream must finish within the existing upstream
