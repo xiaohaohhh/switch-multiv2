@@ -29,6 +29,33 @@ if ($files.Count -lt 10) {
     throw 'Expected the full producer, routing, config, and persistence patch.'
 }
 
+$requiredFiles = @(
+    'codex-rs/features/src/feature_configs.rs',
+    'codex-rs/core/src/config/mod.rs',
+    'codex-rs/core/src/tools/handlers/multi_agents_spec.rs',
+    'codex-rs/core/src/tools/handlers/multi_agents_v2.rs',
+    'codex-rs/core/src/protocol.rs',
+    'codex-rs/protocol/src/protocol.rs'
+)
+foreach ($relative in $requiredFiles) {
+    if ($files -notcontains $relative) {
+        throw "Message-delivery patch is missing $relative."
+    }
+}
+
+$joined = ($files | ForEach-Object { Get-Content -LiteralPath (Join-Path $root $_) -Raw }) -join "`n"
+foreach ($marker in @(
+    'MultiAgentV2MessageDelivery',
+    'message_delivery',
+    'portable_plaintext',
+    'new_portable_plaintext',
+    'ResponseItem::Message'
+)) {
+    if ($joined -notmatch [regex]::Escape($marker)) {
+        throw "Message-delivery patch is missing semantic marker $marker."
+    }
+}
+
 git -C $root apply --reverse --check -- $patch
 if ($LASTEXITCODE -ne 0) {
     throw 'Message-delivery patch cannot be reversed cleanly.'
