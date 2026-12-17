@@ -153,3 +153,11 @@ The loopback probe logs request shape rather than request content. The runner
 checks that all three test messages reached the child as user messages with
 `input_text` and no encrypted part, and that both encrypted and profile-bound
 plaintext tool schemas were present. Stop the probe after testing.
+
+For a deterministic test with no upstream or real API key, start
+`node recovery/Portable-E2E-Mock.mjs` instead of the forwarder. Keep the
+provider pointed at the loopback address and set `PORTABLE_E2E_API_KEY`
+to a fixture value. The mock expects the same `agents` namespace,
+worker role, and runner prompts. Its default child model is
+`agnes-2.5-flash`; set `PORTABLE_E2E_CHILD_MODEL` to override it and pass
+the same value as `-ChildModel`. Start a fresh mock for each run.
