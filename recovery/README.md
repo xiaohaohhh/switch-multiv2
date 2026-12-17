@@ -26,9 +26,10 @@ stream bytes and that the relay receives the same portable body each time.
 The overlay accepts the exact `invalid_encrypted_content` code from an
 HTTP 400/422 response or a structured Responses SSE failure before any bytes
 are committed downstream. It removes nonempty string `encrypted_content`
-fields on direct reasoning input items and opaque `encrypted_content` parts
-nested in `function_call_output.output[]`; visible tool text, images, and audio
-remain. Paginated requests are not rewritten. Portable Mode stores an empty marker keyed by
+fields on direct reasoning input items. Function/tool outputs, collaboration
+ciphertext, compaction checkpoints, and unknown opaque items remain unchanged;
+they cannot trigger recovery on their own. Paginated requests are not rewritten.
+Portable Mode stores an empty marker keyed by
 thread UUID in Codex++ application state, outside the original rollout.
 If the marker cannot be written, the current recovered response is still
 returned. Subsequent requests may need recovery again until the state
@@ -61,12 +62,12 @@ Run `recovery/Test-CodexPlaintext.ps1 -Source <clean Codex checkout>` to verify
 application, formatting, and reversible cleanup. The test refuses a dirty
 checkout and never changes the source after a successful run.
 
-For the complete configuration-backed implementation, apply
-`recovery/codex-v2-message-delivery.patch` with
+The earlier configuration-backed prototype,
+`recovery/codex-v2-message-delivery.patch`, is applied by
 `recovery/Apply-Codex-MessageDelivery.ps1`. It adds
-`[features.multi_agent_v2].message_delivery = "plaintext"`, records the choice
-on each inter-agent communication for replay stability, and renders opted-in
-plaintext tasks as ordinary user messages. Run
+`[features.multi_agent_v2].message_delivery = "plaintext"` to control schema
+annotations and argument routing, but does not persist a portable-message
+decision or change replay to ordinary user messages. Run
 `recovery/Test-CodexMessageDelivery.ps1 -Source <clean Codex checkout>` to
 verify reversible application. The full patch is pinned to Codex base revision
 `065e18b04021008e2e7d504db8dc50275f589f73`; unknown revisions fail closed. The
@@ -80,6 +81,13 @@ Codex `rust-v0.166.0` commit
 plaintext decision on each communication, rendering it as a normal user message
 on replay instead of an OpenAI-only `agent_message`. Verify it with
 `recovery/Test-CodexPortableMessage.ps1 -Source <clean Codex checkout>`.
+
+These optional runtime patches require an explicit deployment setting. They
+do not discover effective child-target capabilities and do not by themselves
+complete issue #6. Keep encrypted delivery for targets with unknown capability.
+The portable patch recognizes the configured tool namespace (including
+`agents`), preserves genuine ciphertext, and retains the official empty-marker
+behavior.
 
 ## Windows x64 package
 
@@ -126,11 +134,25 @@ lifecycle against an isolated copy of the verified official executable.
 It runs the installer lifecycle, extension tests, and gateway tests when the
 matching clean checkout is available. Use `-SkipRust` when the Rust dependency
 cache is unavailable; the script still reports the installer and JavaScript
-checks. It also runs `Test-PortableMessageContract.ps1`, which verifies the
-plaintext user-message shape, encrypted fail-closed behavior, and legacy default
-shape without requiring provider credentials.
+checks. It also runs `Test-PortableMessageContract.ps1`, a standalone fixture
+check of the expected wire shape. That fixture does not execute the Rust
+implementation; use the runtime's Rust tests and a captured live request to
+validate actual delivery.
 
-When a temporary provider credential is available, run
-`recovery/Prepare-PortableMessageE2E.ps1 -BaseUrl <endpoint> -ApiKeyEnvironmentVariable <env-name>`
-to probe `/models` without printing or persisting the key, then prepare the
-parent and child model values for the isolated portable-message scenario.
+For a live check, use a disposable Codex home and an empty working directory.
+Configure `wire_api = "responses"`, `env_key = "OPENAI_API_KEY"`, an explicitly
+plaintext `agents` namespace, and a `worker` role with the model under test.
+Give `PORTABLE_E2E_UPSTREAM_BASE_URL` the HTTPS Responses API base (including
+`/v1` where required), start `node recovery/Portable-E2E-Proxy.mjs`, and point the
+isolated provider at `http://127.0.0.1:18763/v1`. Run in PowerShell 7:
+
+```powershell
+.\recovery\Test-PortableMessageLive.ps1 -Binary <patched-codex.exe> `
+    -IsolatedHome <disposable-directory> -WorkingDirectory <empty-directory>
+```
+
+Set `PORTABLE_E2E_API_KEY` only in the test process environment. The runner finds
+the actual child rollout and requires both exact replies from the same child.
+The loopback probe logs request shape rather than request content; check that
+all three test messages reached the child as user messages with `input_text`
+and no encrypted part. Stop the probe after testing.

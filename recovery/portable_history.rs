@@ -16,26 +16,11 @@ pub fn portable_history(request: &Value) -> Option<Value> {
                 .and_then(Value::as_str)
                 .is_some_and(|value| !value.is_empty())
     };
-    let function_output_has_opaque_item = |item: &Value| {
-        item.get("type").and_then(Value::as_str) == Some("function_call_output")
-            && item
-                .get("output")
-                .and_then(Value::as_array)
-                .is_some_and(|parts| {
-                    parts.iter().any(|part| {
-                        part.get("type").and_then(Value::as_str) == Some("encrypted_content")
-                            && part
-                                .get("encrypted_content")
-                                .and_then(Value::as_str)
-                                .is_some_and(|value| !value.is_empty())
-                    })
-                })
-    };
     if !request
         .get("input")?
         .as_array()?
         .iter()
-        .any(|item| eligible(item) || function_output_has_opaque_item(item))
+        .any(eligible)
     {
         return None;
     }
@@ -43,16 +28,6 @@ pub fn portable_history(request: &Value) -> Option<Value> {
     for item in outbound.get_mut("input")?.as_array_mut()? {
         if eligible(item) {
             item.as_object_mut()?.remove("encrypted_content");
-        }
-        if function_output_has_opaque_item(item) {
-            let output = item.get_mut("output")?.as_array_mut()?;
-            output.retain(|part| {
-                !(part.get("type").and_then(Value::as_str) == Some("encrypted_content")
-                    && part
-                        .get("encrypted_content")
-                        .and_then(Value::as_str)
-                        .is_some_and(|value| !value.is_empty()))
-            });
         }
     }
     Some(outbound)
@@ -107,7 +82,7 @@ mod tests {
     }
 
     #[test]
-    fn removes_only_opaque_function_output_parts() {
+    fn preserves_opaque_function_output_parts_and_declines_tool_only_recovery() {
         let request = json!({
             "input": [
                 {
@@ -128,20 +103,16 @@ mod tests {
                 {"type": "agent_message", "encrypted_content": "collaboration"}
             ]
         });
-        let portable = portable_history(&request).unwrap();
-        assert_eq!(
-            portable["input"][0]["output"],
-            json!([
-                {"type": "input_text", "text": "visible result"},
-                {"type": "input_image", "image_url": "image"}
-            ])
+        assert!(portable_history(&request).is_none());
+        let mut mixed = request.clone();
+        mixed["input"].as_array_mut().unwrap().push(
+            json!({"type": "reasoning", "encrypted_content": "reasoning-only"})
         );
-        assert_eq!(portable["input"][1], request["input"][1]);
-        assert_eq!(portable["input"][2], request["input"][2]);
-        assert_eq!(portable["input"][3], request["input"][3]);
+        let portable = portable_history(&mixed).unwrap();
         assert_eq!(
-            request["input"][0]["output"][1]["encrypted_content"],
-            "opaque-tool-result"
+            &portable["input"].as_array().unwrap()[..4],
+            request["input"].as_array().unwrap()
         );
+        assert!(portable["input"][4].get("encrypted_content").is_none());
     }
 }

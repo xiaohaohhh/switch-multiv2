@@ -482,10 +482,10 @@ index 7713f011..39938cd5 100644
  
      fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>
 diff --git a/codex-rs/core/src/tools/parallel.rs b/codex-rs/core/src/tools/parallel.rs
-index ffb17eb8..0392e21e 100644
+index ffb17eb8..25fdf602 100644
 --- a/codex-rs/core/src/tools/parallel.rs
 +++ b/codex-rs/core/src/tools/parallel.rs
-@@ -110,7 +110,13 @@ impl ToolCallRuntime {
+@@ -110,7 +110,19 @@ impl ToolCallRuntime {
          cancellation_token: CancellationToken,
      ) -> impl std::future::Future<Output = Result<ResponseItemEnvelope, CodexErr>> {
          let error_call = call.clone();
@@ -496,12 +496,18 @@ index ffb17eb8..0392e21e 100644
 +                .config
 +                .multi_agent_v2
 +                .message_delivery,
++            self.step_context
++                .turn
++                .config
++                .multi_agent_v2
++                .tool_namespace
++                .as_deref(),
 +        );
          let recorder = self.session.services.executed_tool_calls.clone();
          let recorded_call = recorder.prepare_direct_call(&call, &source, &self.step_context);
          let step_context = Arc::clone(&self.step_context);
 diff --git a/codex-rs/core/src/tools/router.rs b/codex-rs/core/src/tools/router.rs
-index 36fbfe44..546b6c7c 100644
+index 36fbfe44..e379e9d5 100644
 --- a/codex-rs/core/src/tools/router.rs
 +++ b/codex-rs/core/src/tools/router.rs
 @@ -17,6 +17,7 @@ use crate::tools::registry::ToolExposure;
@@ -512,12 +518,20 @@ index 36fbfe44..546b6c7c 100644
  use codex_otel::SessionTelemetry;
  use codex_otel::TOOL_REGISTRATIONS_METRIC;
  use codex_otel::TOOL_REGISTRATIONS_METRIC_BUCKETS;
-@@ -53,17 +54,28 @@ pub struct ToolCall {
+@@ -53,16 +54,35 @@ pub struct ToolCall {
  }
  
  impl ToolCall {
 -    pub(crate) fn direct_source(&self) -> ToolCallSource {
 -        if self.tool_name.namespace.as_deref() == Some("collaboration")
+-            && matches!(
+-                self.tool_name.name.as_str(),
+-                "spawn_agent" | "send_message" | "followup_task"
+-            )
+-            && self
+-                .encrypted_function_args
+-                .as_ref()
+-                .is_some_and(Vec::is_empty)
 +    /// Classifies a collaboration call as plaintext or encrypted delivery.
 +    ///
 +    /// Upstream selects the plaintext path only for an explicit empty
@@ -527,48 +541,46 @@ index 36fbfe44..546b6c7c 100644
 +    /// plaintext for the three collaboration message tools. Real ciphertext
 +    /// (`Some(non-empty)`) is never downgraded, and the upstream `Some([])` marker keeps
 +    /// working unchanged.
-+    pub(crate) fn direct_source(&self, message_delivery: MultiAgentMessageDelivery) -> ToolCallSource {
-+        let is_collaboration_message = self.tool_name.namespace.as_deref() == Some("collaboration")
-             && matches!(
-                 self.tool_name.name.as_str(),
-                 "spawn_agent" | "send_message" | "followup_task"
--            )
--            && self
--                .encrypted_function_args
--                .as_ref()
--                .is_some_and(Vec::is_empty)
--        {
-+            );
++    pub(crate) fn direct_source(
++        &self,
++        message_delivery: MultiAgentMessageDelivery,
++        tool_namespace: Option<&str>,
++    ) -> ToolCallSource {
++        let is_message_tool = matches!(
++            self.tool_name.name.as_str(),
++            "spawn_agent" | "send_message" | "followup_task"
++        );
++        let namespace = self.tool_name.namespace.as_deref();
++        let is_official_message = namespace == Some("collaboration") && is_message_tool;
++        let is_configured_message = namespace == tool_namespace && is_message_tool;
 +        let backend_plaintext_marker = self
 +            .encrypted_function_args
 +            .as_ref()
 +            .is_some_and(Vec::is_empty);
 +        let configured_plaintext = message_delivery == MultiAgentMessageDelivery::Plaintext
 +            && self.encrypted_function_args.is_none();
-+        if is_collaboration_message && (backend_plaintext_marker || configured_plaintext) {
++        if (is_official_message && backend_plaintext_marker)
++            || (is_configured_message && (backend_plaintext_marker || configured_plaintext))
+         {
              ToolCallSource::DirectPlaintextMessage
          } else {
-             ToolCallSource::Direct
 diff --git a/codex-rs/core/src/tools/router_tests.rs b/codex-rs/core/src/tools/router_tests.rs
-index 498fe970..1b50c07f 100644
+index 498fe970..7aafc0cf 100644
 --- a/codex-rs/core/src/tools/router_tests.rs
 +++ b/codex-rs/core/src/tools/router_tests.rs
-@@ -25,6 +25,7 @@ use codex_protocol::dynamic_tools::DynamicToolNamespaceSpec;
- use codex_protocol::dynamic_tools::DynamicToolNamespaceTool;
- use codex_protocol::dynamic_tools::DynamicToolSpec;
- use codex_protocol::models::ContentItem;
+@@ -19,6 +19,7 @@ use codex_extension_api::ExtensionRegistryBuilder;
+ use codex_extension_api::ResponsesApiTool;
+ use codex_extension_api::ToolCall as ExtensionToolCall;
+ use codex_extension_api::ToolExecutor;
 +use codex_features::MultiAgentMessageDelivery;
- use codex_protocol::models::FunctionCallOutputBody;
- use codex_protocol::models::ResponseItem;
- use codex_tools::ResponsesApiNamespace;
-@@ -59,6 +60,75 @@ fn tool_log_payload_redacts_plaintext_multi_agent_messages() {
+ use codex_protocol::DEFAULT_FUNCTION_NAMESPACE;
+ use codex_protocol::dynamic_tools::DynamicToolFunctionSpec;
+ use codex_protocol::dynamic_tools::DynamicToolNamespaceSpec;
+@@ -59,6 +60,112 @@ fn tool_log_payload_redacts_plaintext_multi_agent_messages() {
      );
  }
  
-+fn collaboration_call(
-+    tool: &str,
-+    encrypted_function_args: Option<Vec<String>>,
-+) -> ToolCall {
++fn collaboration_call(tool: &str, encrypted_function_args: Option<Vec<String>>) -> ToolCall {
 +    ToolCall {
 +        tool_name: ToolName::namespaced("collaboration", tool),
 +        call_id: "call-1".to_string(),
@@ -588,7 +600,7 @@ index 498fe970..1b50c07f 100644
 +    for tool in ["spawn_agent", "send_message", "followup_task"] {
 +        assert_eq!(
 +            collaboration_call(tool, /*encrypted_function_args*/ None)
-+                .direct_source(MultiAgentMessageDelivery::Plaintext),
++                .direct_source(MultiAgentMessageDelivery::Plaintext, Some("collaboration")),
 +            ToolCallSource::DirectPlaintextMessage,
 +            "{tool} should be plaintext under the plaintext policy"
 +        );
@@ -601,7 +613,7 @@ index 498fe970..1b50c07f 100644
 +    for tool in ["spawn_agent", "send_message", "followup_task"] {
 +        assert_eq!(
 +            collaboration_call(tool, /*encrypted_function_args*/ None)
-+                .direct_source(MultiAgentMessageDelivery::Encrypted),
++                .direct_source(MultiAgentMessageDelivery::Encrypted, Some("collaboration")),
 +            ToolCallSource::Direct,
 +            "{tool} must stay encrypted by default"
 +        );
@@ -614,7 +626,7 @@ index 498fe970..1b50c07f 100644
 +    for tool in ["spawn_agent", "send_message", "followup_task"] {
 +        assert_eq!(
 +            collaboration_call(tool, Some(vec!["gAAAA-ciphertext".to_string()]))
-+                .direct_source(MultiAgentMessageDelivery::Plaintext),
++                .direct_source(MultiAgentMessageDelivery::Plaintext, Some("collaboration")),
 +            ToolCallSource::Direct,
 +            "{tool} carries ciphertext and must stay encrypted"
 +        );
@@ -627,9 +639,49 @@ index 498fe970..1b50c07f 100644
 +    for tool in ["wait_agent", "list_agents", "interrupt_agent"] {
 +        assert_eq!(
 +            collaboration_call(tool, /*encrypted_function_args*/ None)
-+                .direct_source(MultiAgentMessageDelivery::Plaintext),
++                .direct_source(MultiAgentMessageDelivery::Plaintext, Some("collaboration")),
 +            ToolCallSource::Direct,
 +            "{tool} carries no task payload"
++        );
++    }
++}
++
++#[test]
++fn plaintext_policy_respects_the_configured_namespace() {
++    for tool in ["spawn_agent", "send_message", "followup_task"] {
++        for namespace in [Some("agents"), None] {
++            let mut call = collaboration_call(tool, None);
++            call.tool_name = match namespace {
++                Some(namespace) => ToolName::namespaced(namespace, tool),
++                None => ToolName::plain(tool),
++            };
++            assert_eq!(
++                call.direct_source(MultiAgentMessageDelivery::Plaintext, namespace),
++                ToolCallSource::DirectPlaintextMessage,
++            );
++            assert_eq!(
++                call.direct_source(MultiAgentMessageDelivery::Encrypted, namespace),
++                ToolCallSource::Direct,
++            );
++            call.encrypted_function_args = Some(vec!["ciphertext".to_string()]);
++            assert_eq!(
++                call.direct_source(MultiAgentMessageDelivery::Plaintext, namespace),
++                ToolCallSource::Direct,
++            );
++        }
++        let mut unrelated = collaboration_call(tool, None);
++        unrelated.tool_name = ToolName::namespaced("mcp_other", tool);
++        for marker in [None, Some(vec![])] {
++            unrelated.encrypted_function_args = marker;
++            assert_eq!(
++                unrelated.direct_source(MultiAgentMessageDelivery::Plaintext, Some("agents")),
++                ToolCallSource::Direct,
++            );
++        }
++        assert_eq!(
++            collaboration_call(tool, Some(vec![]))
++                .direct_source(MultiAgentMessageDelivery::Encrypted, Some("agents")),
++            ToolCallSource::DirectPlaintextMessage,
 +        );
 +    }
 +}
@@ -637,13 +689,13 @@ index 498fe970..1b50c07f 100644
  impl codex_extension_api::ToolContributor for ExtensionEchoContributor {
      fn tools(
          &self,
-@@ -230,7 +300,10 @@ async fn build_tool_call_uses_namespace_for_registry_name() -> anyhow::Result<()
+@@ -230,7 +337,10 @@ async fn build_tool_call_uses_namespace_for_registry_name() -> anyhow::Result<()
      );
      assert_eq!(call.call_id, "call-namespace");
      assert_eq!(call.encrypted_function_args, Some(Vec::new()));
 -    assert_eq!(call.direct_source(), ToolCallSource::Direct);
 +    assert_eq!(
-+        call.direct_source(Default::default()),
++        call.direct_source(Default::default(), Some("collaboration")),
 +        ToolCallSource::Direct
 +    );
      match call.payload {

@@ -26,16 +26,14 @@ if ($LASTEXITCODE -ne 0) {
 
 $files = git -C $root diff --name-only
 if ($files.Count -lt 10) {
-    throw 'Expected the full producer, routing, config, and persistence patch.'
+    throw 'Expected the producer, routing, and config patch.'
 }
 
 $requiredFiles = @(
     'codex-rs/features/src/feature_configs.rs',
     'codex-rs/core/src/config/mod.rs',
     'codex-rs/core/src/tools/handlers/multi_agents_spec.rs',
-    'codex-rs/core/src/tools/handlers/multi_agents_v2.rs',
-    'codex-rs/core/src/protocol.rs',
-    'codex-rs/protocol/src/protocol.rs'
+    'codex-rs/core/src/tools/handlers/multi_agents_v2.rs'
 )
 foreach ($relative in $requiredFiles) {
     if ($files -notcontains $relative) {
@@ -47,9 +45,7 @@ $joined = ($files | ForEach-Object { Get-Content -LiteralPath (Join-Path $root $
 foreach ($marker in @(
     'MultiAgentV2MessageDelivery',
     'message_delivery',
-    'portable_plaintext',
-    'new_portable_plaintext',
-    'ResponseItem::Message'
+    'DirectPlaintextMessage'
 )) {
     if ($joined -notmatch [regex]::Escape($marker)) {
         throw "Message-delivery patch is missing semantic marker $marker."

@@ -17,6 +17,9 @@ $core = Join-Path $root 'target/release/codex-plus-plus.exe'
 if (-not (Test-Path -LiteralPath $core -PathType Leaf)) { throw 'Release executable is missing.' }
 if (Test-Path -LiteralPath $Output) { throw 'Output must be a new directory.' }
 $officialHash = (Get-FileHash -LiteralPath $officialPath -Algorithm SHA256).Hash
+if ($officialHash -ne '12BAB4AFAEC864EED6098941DDF18C514962DDD8191F9EEF564FF264F7CB8B8A') {
+    throw 'Unsupported or modified official Codex++ executable.'
+}
 
 $extension = Join-Path (Split-Path -Parent $PSScriptRoot) 'extension'
 $package = (New-Item -ItemType Directory -Path $Output).FullName

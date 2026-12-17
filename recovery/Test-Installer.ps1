@@ -62,6 +62,20 @@ try {
     }
     Assert ($rejected -and -not (Test-Path -LiteralPath $state)) 'Unsupported official build changed state.'
 
+    $forged = New-Fixture 'forged'
+    $manifestPath = Join-Path $forged 'recovery-package.json'
+    $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+    $manifest.officialExeSha256 = (Get-FileHash -LiteralPath (Join-Path $badDir $program)).Hash
+    $manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $manifestPath
+    $rejected = $false
+    try {
+        & $installer -InstallDir $badDir.FullName -PackageDir $forged -StateRoot $state
+    } catch {
+        if ($_ -notlike '*Unsupported recovery package*') { throw }
+        $rejected = $true
+    }
+    Assert ($rejected -and -not (Test-Path -LiteralPath $state)) 'Manifest authorized an unknown official build.'
+
     & $installer -InstallDir $official.FullName -PackageDir $first -StateRoot $state
     Assert ((Get-SelectedPayload) -eq 'version-one') 'Initial package was not selected.'
     $tampered = New-Fixture 'tampered'

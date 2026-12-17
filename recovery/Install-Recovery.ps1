@@ -9,6 +9,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $pinnedCommit = '75b4f1acba1c8ad571a1757a2bf5d2d7e2f752c8'
+$officialHash = '12BAB4AFAEC864EED6098941DDF18C514962DDD8191F9EEF564FF264F7CB8B8A'
 $program = 'codex-plus-plus.exe'
 $payloadFiles = @(
     $program,
@@ -57,7 +58,7 @@ function Get-Package($Root) {
     $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json -AsHashtable
     if ($manifest.schema -ne 1 -or $manifest.codexVersion -ne '2.9.12' -or
         $manifest.upstreamCommit -ne $pinnedCommit -or $manifest.platform -ne 'windows-x64' -or
-        $manifest.officialExeSha256 -notmatch '^[a-fA-F0-9]{64}$') {
+        $manifest.officialExeSha256 -ne $officialHash) {
         throw 'Unsupported recovery package.'
     }
     foreach ($relative in $payloadFiles) {

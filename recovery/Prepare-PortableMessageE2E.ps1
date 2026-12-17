@@ -14,7 +14,7 @@ if ([string]::IsNullOrWhiteSpace($apiKey)) {
     throw "The process environment variable '$ApiKeyEnvironmentVariable' is not set."
 }
 
-$modelsUri = [Uri]::new($BaseUrl, 'models')
+$modelsUri = [Uri]::new($BaseUrl.AbsoluteUri.TrimEnd('/') + '/models')
 $headers = @{ Authorization = "Bearer $apiKey" }
 try {
     $response = Invoke-RestMethod -Uri $modelsUri -Headers $headers -Method Get -TimeoutSec 15
@@ -32,7 +32,10 @@ Write-Output "Parent model: $ParentModel"
 Write-Output "Child model: $ChildModel"
 Write-Output ''
 Write-Output 'Next isolated run settings:'
-Write-Output '  CODEX_V2_MESSAGE_DELIVERY=plaintext'
+Write-Output '  [features.multi_agent_v2]'
+Write-Output '  enabled = true'
+Write-Output '  message_delivery = "plaintext"'
+Write-Output '  tool_namespace = "agents"'
 Write-Output "  PARENT_MODEL=$ParentModel"
 Write-Output "  CHILD_MODEL=$ChildModel"
 Write-Output ''
