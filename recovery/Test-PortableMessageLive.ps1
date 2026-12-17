@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory)] [string] $WorkingDirectory,
     [Parameter(Mandatory)] [string] $ProbeLog,
     [Parameter(Mandatory)] [string] $ChildModel,
+    [switch] $ExpectUnknownTarget,
     [string] $ApiKeyEnvironmentVariable = 'PORTABLE_E2E_API_KEY'
 )
 
@@ -102,6 +103,33 @@ function Assert-ChildReply([string] $Path, [int] $AfterLine, [string] $Expected)
 }
 
 $testStarted = [DateTime]::UtcNow
+function Read-TestRequests {
+    Get-Content -LiteralPath $probePath | Select-Object -Skip $probeStart |
+        Where-Object { $_.StartsWith('{') } | ForEach-Object { ConvertFrom-Json -InputObject $_ } |
+        Where-Object event -eq 'request'
+}
+
+if ($ExpectUnknownTarget) {
+    $events = Invoke-TestTurn 'Try agents.prepare_agent_spawn for wire_child. Do not spawn a child.'
+    $expectedReply = @($events | Where-Object {
+        $_.type -eq 'item.completed' -and $_.item.type -eq 'agent_message' -and
+        $_.item.text.Trim() -ceq 'UNKNOWN_TARGET_RETAINED_ENCRYPTED'
+    })
+    $requests = @(Read-TestRequests)
+    $tools = @($requests | ForEach-Object { $_.tools })
+    if ($expectedReply.Count -ne 1 -or @($requests | Where-Object model -CEQ $ChildModel).Count -gt 0 -or
+        @($tools | Where-Object { $_.name.EndsWith('_plaintext') }).Count -gt 0) {
+        throw 'Unknown recipient did not stay on the encrypted path.'
+    }
+    foreach ($name in @('spawn_agent', 'send_message', 'followup_task')) {
+        if (@($tools | Where-Object { $_.name -eq $name -and $_.messageEncrypted }).Count -eq 0) {
+            throw "Expected encrypted schema for $name."
+        }
+    }
+    Write-Output 'Unknown target rejected plaintext preparation; encrypted schemas remained and no child was started.'
+    return
+}
+
 $initial = Invoke-TestTurn @'
 This is a transport smoke test. First use agents.prepare_agent_spawn with
 task_name wire_child, agent_type worker, and fork_turns none. Then use the returned
@@ -130,9 +158,7 @@ if ((Find-ChildRollout $thread) -ne $child) {
 $null = Assert-ChildReply $child $afterInitial 'PARENT_MESSAGE_TOKEN_7K FOLLOWUP_TOKEN_9M'
 Write-Output 'Resumed child turn passed.'
 
-$requests = @(Get-Content -LiteralPath $probePath | Select-Object -Skip $probeStart |
-    Where-Object { $_.StartsWith('{') } | ForEach-Object { ConvertFrom-Json -InputObject $_ } |
-    Where-Object event -eq 'request')
+$requests = @(Read-TestRequests)
 foreach ($marker in @('PORTABLE_WIRE_CHILD_OK', 'PARENT_MESSAGE_TOKEN_7K', 'FOLLOWUP_TOKEN_9M')) {
     $items = @($requests | Where-Object model -CEQ $ChildModel | ForEach-Object { $_.input } |
         Where-Object { $_.markers -ccontains $marker })

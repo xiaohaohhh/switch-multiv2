@@ -161,3 +161,10 @@ to a fixture value. The mock expects the same `agents` namespace,
 worker role, and runner prompts. Its default child model is
 `agnes-2.5-flash`; set `PORTABLE_E2E_CHILD_MODEL` to override it and pass
 the same value as `-ChildModel`. Start a fresh mock for each run.
+
+To verify an unknown recipient, use a second isolated configuration with the
+same worker role but omit `collaboration_transport` from the provider. Start
+the mock with `PORTABLE_E2E_EXPECT_UNKNOWN=1` and pass `-ExpectUnknownTarget`
+to the runner. It verifies that preparation is rejected, the original tool
+schemas remain encrypted, no plaintext producer is offered, and no child is
+started.

@@ -7,6 +7,7 @@ const delays = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const toolsToLog = new Set(["spawn_agent", "send_message", "followup_task"]);
 const childModel = process.env.PORTABLE_E2E_CHILD_MODEL ?? "agnes-2.5-flash";
 const port = Number(process.env.PORTABLE_E2E_PROXY_PORT ?? "18763");
+const expectUnknown = process.env.PORTABLE_E2E_EXPECT_UNKNOWN === "1";
 let sequence = 0;
 let childRuns = 0;
 const seen = new Set();
@@ -36,6 +37,20 @@ function text(id, content) {
 async function respond(body) {
   const input = body.input ?? [];
   const user = input.filter((item) => item.type === "message" && item.role === "user");
+  if (expectUnknown) {
+    if (body.model === childModel) throw new Error("Unknown target unexpectedly spawned");
+    if (!seen.has("prepare_unknown")) {
+      seen.add("prepare_unknown");
+      return call("prepare_unknown", "prepare_agent_spawn", {
+        task_name: "wire_child", agent_type: "worker", fork_turns: "none",
+      });
+    }
+    const denial = input.find((item) => item.type === "function_call_output" && item.call_id === "prepare_unknown");
+    if (!JSON.stringify(denial?.output ?? "").includes("does not explicitly accept plaintext collaboration")) {
+      throw new Error("Unknown target preparation was not rejected");
+    }
+    return text("msg_unknown", "UNKNOWN_TARGET_RETAINED_ENCRYPTED");
+  }
   if (body.model === childModel) {
     const contents = JSON.stringify(user);
     if (contents.includes(markers[1]) && contents.includes(markers[2])) {
