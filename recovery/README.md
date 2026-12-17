@@ -129,3 +129,8 @@ cache is unavailable; the script still reports the installer and JavaScript
 checks. It also runs `Test-PortableMessageContract.ps1`, which verifies the
 plaintext user-message shape, encrypted fail-closed behavior, and legacy default
 shape without requiring provider credentials.
+
+When a temporary provider credential is available, run
+`recovery/Prepare-PortableMessageE2E.ps1 -BaseUrl <endpoint> -ApiKeyEnvironmentVariable <env-name>`
+to probe `/models` without printing or persisting the key, then prepare the
+parent and child model values for the isolated portable-message scenario.
