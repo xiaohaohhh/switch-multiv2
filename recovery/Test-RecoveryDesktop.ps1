@@ -105,8 +105,6 @@ try {
         updateAutoCheck = $false
         updateAutoDownload = $false
         protocolProxyAutoRetry = $false
-        protocolProxyAutoRetryMode = 'buffered'
-        protocolProxyAutoRetryCommitDelayMs = 0
     } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $state 'settings.json') -Encoding utf8
     $thread = [Guid]::NewGuid().ToString()
     $inputBody = @{

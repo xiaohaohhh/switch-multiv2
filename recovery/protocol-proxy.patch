@@ -44,7 +44,7 @@ index 075cab5..5a51184 100644
      sqlite_home: &Path,
      thread: &str,
 diff --git a/crates/codex-plus-core/src/protocol_proxy.rs b/crates/codex-plus-core/src/protocol_proxy.rs
-index 0da967d..72e6e60 100644
+index 0da967d..107c433 100644
 --- a/crates/codex-plus-core/src/protocol_proxy.rs
 +++ b/crates/codex-plus-core/src/protocol_proxy.rs
 @@ -17,6 +17,9 @@ use crate::settings::{RelayProtocol, SettingsStore};
@@ -674,9 +674,9 @@ index 0da967d..72e6e60 100644
              && !exec_adapted
 -            && auto_retry.is_some()
 -            && buffered_mode
-+            && (opaque_recovery == OpaqueRecovery::Replay
-+                || (buffered_mode
-+                    && (opaque_recovery == OpaqueRecovery::Observe || auto_retry.is_some())))
++            // Opaque recovery must see the terminal event before committing output.
++            && (matches!(opaque_recovery, OpaqueRecovery::Observe | OpaqueRecovery::Replay)
++                || (buffered_mode && auto_retry.is_some()))
          {
              match read_responses_stream_for_buffering(&mut upstream, live_request_id).await {
                  BufferedResponsesStream::Complete {

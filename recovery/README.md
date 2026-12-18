@@ -44,14 +44,15 @@ fall back to a shared session ID. Recovery is not applied to strict reasoning
 routes or standalone compaction requests.
 It cannot silently replay a stream after downstream commit, and does not
 recover arbitrary WebSocket failures or connection drops without a
-structured error. Select the gateway's `buffered` response mode
-(`protocolProxyAutoRetryMode`) to keep
-eligible first-attempt streams uncommitted until an upstream terminal event,
-including failures after text output. This also works with ordinary network
-retry turned off. The existing buffer limits still apply; on overflow the
-gateway falls back to forwarding the original stream. A replay must complete
-within those limits before it can replace the original. This overlay adds no
-recovery logs.
+structured error. Even in the default streaming mode, the gateway holds
+eligible first-attempt responses until an upstream terminal event, covering
+failures after upstream text output. This works with ordinary network retry
+turned off. Eligible responses therefore do not display text incrementally
+unless the buffer limit is reached; requests outside recovery keep the
+configured response mode. Past the existing 32 MiB or 300-second buffering
+limit, the gateway falls back to forwarding the original stream. A replay
+must complete within those limits before it can replace the original. This
+overlay adds no recovery logs.
 
 The gateway sees the current Responses request and the selected relay for
 that request. Producer-side collaboration delivery also needs the effective
@@ -138,8 +139,9 @@ Run `recovery/Test-RecoveryDesktop.ps1 -Binary <packaged-codex-plus-plus.exe>`
 in PowerShell 7 with Node available to verify the packaged Windows manager.
 It uses an isolated home, WebView directory, state directory, and loopback
 ports; the test does not use existing accounts or connect to a running Codex
-debug target. The fixture sends partial text followed by an opaque-state
-error. The runner checks recovery and then starts a new manager on the
+debug target. The fixture uses default streaming settings and sends partial
+text followed by an opaque-state error after the normal commit window. The
+runner checks recovery and then starts a new manager on the
 same test state to verify that it uses Portable Mode without retrying.
 Use `-StartupOnly` to check that the selected manager owns its gateway
 listener without exercising recovery.

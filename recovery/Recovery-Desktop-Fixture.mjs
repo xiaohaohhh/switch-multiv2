@@ -43,7 +43,8 @@ const server = http.createServer(async (req, res) => {
     if (original) {
       res.write(event({ type: "response.created", response: { id: "resp_desktop_original" } }));
       res.write(event({ type: "response.output_text.delta", delta: "discard partial fixture output" }));
-      await new Promise((resolve) => setTimeout(resolve, 300));
+      // Put the error beyond the default one-second first-output commit window.
+      await new Promise((resolve) => setTimeout(resolve, 1800));
       res.end(failure);
     } else {
       res.end(completed);
