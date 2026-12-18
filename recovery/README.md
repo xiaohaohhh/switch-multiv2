@@ -24,6 +24,13 @@ A separate-process fixture verifies that a child retains Portable Mode when
 the gateway process is replaced, while the parent still sends its original
 history and the fixture rollout remains byte-for-byte unchanged.
 
+After building the manager, run `recovery/Test-SessionPreservation.ps1
+-Source <patched Codex++ checkout> -Release` in PowerShell 7. It runs the
+gateway against a loopback relay which rejects the original request and all
+three retries. It checks the original error, unchanged rollout and index,
+and the same output from the product's session reader and Markdown exporter
+before and after exhaustion. The verifier seeds only a temporary test home.
+
 ## Recovery scope
 
 The overlay accepts the exact `invalid_encrypted_content` code from an
