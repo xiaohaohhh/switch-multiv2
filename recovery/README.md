@@ -44,8 +44,14 @@ fall back to a shared session ID. Recovery is not applied to strict reasoning
 routes or standalone compaction requests.
 It cannot silently replay a stream after downstream commit, and does not
 recover arbitrary WebSocket failures or connection drops without a
-structured error. A replay stream must finish within the existing upstream
-buffer limits before it can be selected. This overlay adds no recovery logs.
+structured error. Select the gateway's `buffered` response mode
+(`protocolProxyAutoRetryMode`) to keep
+eligible first-attempt streams uncommitted until an upstream terminal event,
+including failures after text output. This also works with ordinary network
+retry turned off. The existing buffer limits still apply; on overflow the
+gateway falls back to forwarding the original stream. A replay must complete
+within those limits before it can replace the original. This overlay adds no
+recovery logs.
 
 The gateway sees the current Responses request and the selected relay for
 that request. Producer-side collaboration delivery also needs the effective
