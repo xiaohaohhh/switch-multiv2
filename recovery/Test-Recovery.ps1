@@ -13,6 +13,9 @@ $upstream = (Resolve-Path -LiteralPath $UpstreamSource).ProviderPath
 
 & (Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe') -NoLogo -NoProfile `
     -File (Join-Path $PSScriptRoot 'Test-Installer.ps1') -OfficialExe $OfficialExe
+if ($LASTEXITCODE -ne 0) {
+    throw 'Installer lifecycle tests failed.'
+}
 
 node --test (Join-Path $root 'extension/tests/protocol.test.mjs')
 if ($LASTEXITCODE -ne 0) {
