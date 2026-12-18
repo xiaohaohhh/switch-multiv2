@@ -132,13 +132,14 @@ Codex++ extension manager.
 
 To build from source, apply the overlay as above. In the upstream
 `apps/codex-plus-manager` directory run `npm ci` and `npm run vite:build`.
-From the upstream root run
-`cargo build --locked --release -p codex-plus-manager --bin codex-plus-plus`.
 Then run this repository's `recovery/Build-Package.ps1` with `-Source`
 pointing to the upstream checkout, `-OfficialExe` pointing to the untouched
-official executable, and `-Output` pointing to a new directory. The package
-records the official executable's SHA-256 and the installer verifies that exact
+official executable, and `-Output` pointing to a new directory. The script runs
+the locked Cargo release build and packages the executable reported by Cargo.
+The package records the official executable's SHA-256 and the installer verifies that exact
 file before switching launchers.
+`recovery/Test-BuildPackage.ps1 -Source <patched checkout> -OfficialExe <path>`
+checks artifact selection and build failures without compiling the application.
 `recovery/Test-Installer.ps1 -OfficialExe <path>` exercises the launcher
 lifecycle against an isolated copy of the verified official executable.
 
