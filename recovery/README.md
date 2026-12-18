@@ -151,6 +151,9 @@ debug target. The fixture uses default streaming settings and sends partial
 text followed by an opaque-state error after the normal commit window. The
 runner checks recovery and then starts a new manager on the
 same test state to verify that it uses Portable Mode without retrying.
+Use `-RetryAfterSeconds 1` to verify that the gateway delays the retry, or
+`-RetryAfterSeconds 31` to verify that an over-budget delay returns the original
+error without retrying.
 Use `-StartupOnly` to check that the selected manager owns its gateway
 listener without exercising recovery.
 

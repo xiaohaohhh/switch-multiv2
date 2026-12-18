@@ -2,12 +2,13 @@
 param(
     [Parameter(Mandatory)] [string] $Binary,
     [string] $ScratchRoot = [IO.Path]::GetTempPath(),
+    [ValidateSet(0, 1, 31)] [int] $RetryAfterSeconds = 0,
     [switch] $StartupOnly
 )
 
 $ErrorActionPreference = 'Stop'
 $exe = (Resolve-Path -LiteralPath $Binary).ProviderPath
-$node = (Get-Command node.exe).Source
+$node = (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source
 $scratch = (Resolve-Path -LiteralPath $ScratchRoot).ProviderPath
 $root = (New-Item -ItemType Directory -Path (Join-Path $scratch ('recovery-desktop-' + [Guid]::NewGuid().ToString('N')))).FullName
 $state = Join-Path $root 'state'
@@ -32,7 +33,7 @@ do { $launcherGuard = New-LoopbackPort } while ($launcherGuard -in @($port, $gua
 $log = Join-Path $root 'fixture.log'
 $process = $null
 $fixtureScript = Join-Path $PSScriptRoot 'Recovery-Desktop-Fixture.mjs'
-$fixture = Start-Process -FilePath $node -ArgumentList ('"{0}"' -f $fixtureScript) -WindowStyle Hidden -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru
+$fixture = Start-Process -FilePath $node -ArgumentList ('"{0}" {1}' -f $fixtureScript, $RetryAfterSeconds) -WindowStyle Hidden -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru
 
 function Start-IsolatedDesktop {
     $start = [Diagnostics.ProcessStartInfo]::new($exe)
@@ -137,17 +138,33 @@ try {
             -ContentType 'application/json' -Body $inputBody
         $events = @($response.Content -split '\r?\n' | Where-Object { $_.StartsWith('data: {') } |
             ForEach-Object { ConvertFrom-Json -InputObject $_.Substring(6) })
+        $requests = @(Get-Content -LiteralPath $log | Select-Object -Skip 1 | ForEach-Object { ConvertFrom-Json -InputObject $_ })
+        if ($RetryAfterSeconds -eq 31) {
+            if ($response.StatusCode -ne 200 -or $requests.Count -ne 1 -or -not $requests[0].original -or
+                $requests[0].thread -cne $thread -or @($events | Where-Object {
+                    $_.type -ceq 'response.failed' -and $_.response.id -ceq 'resp_desktop_original' -and
+                    $_.response.error.code -ceq 'invalid_encrypted_content'
+                }).Count -ne 1 -or @($events | Where-Object type -CEQ 'response.completed').Count -gt 0 -or
+                (Test-Path -LiteralPath (Join-Path $state "portable-mode-v1/$thread"))) {
+                throw "Over-budget Retry-After did not return just the original attempt. Diagnostics: $root"
+            }
+            Write-Output "Desktop honored the 31-second Retry-After budget: one upstream request and the original error. Evidence: $root"
+            return
+        }
         if ($response.StatusCode -ne 200 -or @($events | Where-Object {
             $_.type -ceq 'response.completed' -and $_.response.id -ceq 'resp_desktop_fixture'
         }).Count -ne 1 -or $response.Content -match 'resp_desktop_original|discard partial|invalid_encrypted_content' -or
         @($events | Where-Object type -In @('response.failed', 'response.incomplete', 'error')).Count -gt 0) {
             throw "Did not receive just the recovered response. Diagnostics: $root"
         }
-        $requests = @(Get-Content -LiteralPath $log | Select-Object -Skip 1 | ForEach-Object { ConvertFrom-Json -InputObject $_ })
         if ($requests.Count -ne $expected -or -not $requests[0].original -or
             @($requests | Where-Object thread -CNE $thread).Count -gt 0 -or
             @($requests | Select-Object -Skip 1 | Where-Object original).Count -gt 0) {
             throw "Unexpected retry sequence. Diagnostics: $root"
+        }
+        if ($RetryAfterSeconds -eq 1 -and
+            ($requests[1].receivedAt - $requests[0].failedAt) -lt 950) {
+            throw "Gateway retried before the advertised one-second delay. Diagnostics: $root"
         }
         $marker = Get-Item -LiteralPath (Join-Path $state "portable-mode-v1/$thread")
         if ($marker.Length -ne 0) { throw 'Invalid Portable Mode marker' }

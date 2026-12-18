@@ -1,6 +1,7 @@
 // Loopback-only SSE fixture for the Windows desktop recovery smoke test.
 import http from "node:http";
 import * as zlib from "node:zlib";
+const retryAfterSeconds = Number(process.argv[2] ?? "0");
 const event = (value) => `data: ${JSON.stringify(value)}\n\n`;
 const completed = event({ type: "response.completed", response: {
   id: "resp_desktop_fixture", status: "completed", output: [],
@@ -38,15 +39,19 @@ const server = http.createServer(async (req, res) => {
     const original = Object.hasOwn(reasoning, "encrypted_content");
     if (original && reasoning.encrypted_content !== "fixture-ciphertext") throw new Error("Wrong original ciphertext");
     const thread = req.headers["thread-id"] ?? "";
-    process.stdout.write(`${JSON.stringify({ original, thread })}\n`);
-    res.writeHead(200, { "content-type": "text/event-stream" });
+    const receivedAt = performance.now();
+    const headers = { "content-type": "text/event-stream" };
+    if (original && retryAfterSeconds > 0) headers["retry-after"] = String(retryAfterSeconds);
+    res.writeHead(200, headers);
     if (original) {
       res.write(event({ type: "response.created", response: { id: "resp_desktop_original" } }));
       res.write(event({ type: "response.output_text.delta", delta: "discard partial fixture output" }));
       // Put the error beyond the default one-second first-output commit window.
       await new Promise((resolve) => setTimeout(resolve, 1800));
+      process.stdout.write(`${JSON.stringify({ original, thread, receivedAt, failedAt: performance.now() })}\n`);
       res.end(failure);
     } else {
+      process.stdout.write(`${JSON.stringify({ original, thread, receivedAt })}\n`);
       res.end(completed);
     }
   } catch (error) {
