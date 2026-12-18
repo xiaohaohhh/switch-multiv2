@@ -80,7 +80,7 @@ let nextRequestId = 0;
 const server = http.createServer((request, response) => {
   const requestId = ++nextRequestId;
   const incoming = new URL(request.url ?? "/", "http://127.0.0.1");
-  if (request.method !== "POST" || incoming.pathname !== `${upstreamBase.pathname.replace(/\/$/, "")}/responses`) {
+  if (request.method !== "POST" || incoming.pathname !== "/v1/responses") {
     response.writeHead(404).end();
     return;
   }
@@ -96,7 +96,7 @@ const server = http.createServer((request, response) => {
     const body = Buffer.concat(chunks);
     safeRequestSummary(request, body, requestId);
     const target = new URL(upstreamBase);
-    target.pathname = incoming.pathname;
+    target.pathname = `${upstreamBase.pathname.replace(/\/$/, "")}/responses`;
     target.search = incoming.search;
     const headers = { ...request.headers };
     delete headers.host;
