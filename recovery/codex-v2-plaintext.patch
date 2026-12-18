@@ -1,0 +1,79 @@
+diff --git a/codex-rs/core/src/tools/handlers/multi_agents_spec.rs b/codex-rs/core/src/tools/handlers/multi_agents_spec.rs
+index 04e0d85..cbe4d6a 100644
+--- a/codex-rs/core/src/tools/handlers/multi_agents_spec.rs
++++ b/codex-rs/core/src/tools/handlers/multi_agents_spec.rs
+@@ -235,7 +235,7 @@ pub fn create_send_message_tool() -> ToolSpec {
+             JsonSchema::string(Some(
+                 "Message text to queue on the target agent.".to_string(),
+             ))
+-            .with_encrypted(),
++            .agent_message_schema(),
+         ),
+     ]);
+ 
+@@ -268,7 +268,7 @@ pub fn create_followup_task_tool() -> ToolSpec {
+             JsonSchema::string(Some(
+                 "Message text to send to the target agent.".to_string(),
+             ))
+-            .with_encrypted(),
++            .agent_message_schema(),
+         ),
+     ]);
+ 
+@@ -691,6 +691,24 @@ fn spawn_agent_common_properties_v1(agent_type_description: &str) -> BTreeMap<St
+     ])
+ }
+ 
++pub(super) fn plaintext_agent_messages_enabled() -> bool {
++    std::env::var("CODEX_V2_PLAINTEXT").as_deref() == Ok("1")
++}
++
++trait AgentMessageSchema {
++    fn agent_message_schema(self) -> JsonSchema;
++}
++
++impl AgentMessageSchema for JsonSchema {
++    fn agent_message_schema(self) -> JsonSchema {
++        if plaintext_agent_messages_enabled() {
++            self
++        } else {
++            self.with_encrypted()
++        }
++    }
++}
++
+ fn spawn_agent_common_properties_v2(agent_type_description: &str) -> BTreeMap<String, JsonSchema> {
+     BTreeMap::from([
+         (
+@@ -698,7 +716,7 @@ fn spawn_agent_common_properties_v2(agent_type_description: &str) -> BTreeMap<St
+             JsonSchema::string(Some(
+                 "Initial plain-text task for the new agent.".to_string(),
+             ))
+-            .with_encrypted(),
++            .agent_message_schema(),
+         ),
+         (
+             "agent_type".to_string(),
+diff --git a/codex-rs/core/src/tools/handlers/multi_agents_v2.rs b/codex-rs/core/src/tools/handlers/multi_agents_v2.rs
+index 14ddd1e..5d0d0c7 100644
+--- a/codex-rs/core/src/tools/handlers/multi_agents_v2.rs
++++ b/codex-rs/core/src/tools/handlers/multi_agents_v2.rs
+@@ -54,11 +54,13 @@ fn agent_message_from_tool(
+     message: String,
+     source: &crate::tools::context::ToolCallSource,
+ ) -> AgentMessage {
+-    if matches!(
+-        source,
+-        crate::tools::context::ToolCallSource::DirectPlaintextMessage
+-            | crate::tools::context::ToolCallSource::CodeMode { .. }
+-    ) {
++    if super::multi_agents_spec::plaintext_agent_messages_enabled()
++        || matches!(
++            source,
++            crate::tools::context::ToolCallSource::DirectPlaintextMessage
++                | crate::tools::context::ToolCallSource::CodeMode { .. }
++        )
++    {
+         AgentMessage::Plaintext(message)
+     } else {
+         AgentMessage::Encrypted(message)
