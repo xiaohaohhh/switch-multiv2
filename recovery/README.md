@@ -134,6 +134,16 @@ file before switching launchers.
 `recovery/Test-Installer.ps1 -OfficialExe <path>` exercises the launcher
 lifecycle against an isolated copy of the verified official executable.
 
+Run `recovery/Test-RecoveryDesktop.ps1 -Binary <packaged-codex-plus-plus.exe>`
+in PowerShell 7 with Node available to verify the packaged Windows manager.
+It uses an isolated home, WebView directory, state directory, and loopback
+ports; the test does not use existing accounts or connect to a running Codex
+debug target. The fixture sends partial text followed by an opaque-state
+error. The runner checks recovery and then starts a new manager on the
+same test state to verify that it uses Portable Mode without retrying.
+Use `-StartupOnly` to check that the selected manager owns its gateway
+listener without exercising recovery.
+
 `recovery/Test-Recovery.ps1` is the repository-level verification entry point.
 It runs the installer lifecycle, extension tests, and gateway tests when the
 matching clean checkout is available. Use `-SkipRust` when the Rust dependency
